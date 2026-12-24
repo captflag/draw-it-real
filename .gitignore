@@ -1,3 +1,9 @@
 *
 !.gitignore
 !index.html
+!app.js
+!manifest.webmanifest
+!icon-180.png
+!icon-512.png
+!og.png
+!README.md

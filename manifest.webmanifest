@@ -1,0 +1,14 @@
+{
+  "name": "Draw it real",
+  "short_name": "Draw it real",
+  "description": "Draw on your camera with a finger. Your drawing puffs up into a 3D toy you can grab, throw and film.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#1a1338",
+  "theme_color": "#1a1338",
+  "icons": [
+    { "src": "icon-180.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
