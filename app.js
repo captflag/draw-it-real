@@ -197,7 +197,9 @@ const CAMERA_TROUBLE = {
 };
 async function openCamera() {
   const result = await startCamera(facing, fakecam);
-  wantCamera = result.ok;                              // a camera that was refused is not asked for again each time the page comes back
+  // keep trying when the page comes back, unless this camera can never work (refused, missing, unsupported):
+  // a camera that was merely busy for a moment must not be given up on
+  wantCamera = result.ok || !['NotAllowedError', 'NotFoundError', 'Insecure', 'Unsupported'].includes(result.reason);
   $('flip').hidden = !result.ok || result.cameras < 2;
   $('air').hidden = $('edges').hidden = !result.ok;
   if (!result.ok) setAir(false);
@@ -258,14 +260,15 @@ function refreshButtons() {
 async function make() {
   if (busy || !strokes.some(s => s.length > 1)) return;
   busy = true;
-  const mine = strokes.map(s => pen(s.slice(), s.c));  // a copy: a finger still drawing must not change the toy after the fact
+  const drawn = strokes;
+  const mine = drawn.map(s => pen(s.slice(), s.c));    // a copy: a finger still drawing must not change the toy after the fact
   strokes = []; inkDirty = true;
   refreshButtons();
   const wipesBefore = wipes;
   const t = await addThing(mine, look);
   busy = false;
   if (wipes !== wipesBefore) { if (t) removeThing(t); return refreshButtons(); }   // cleared while it was building: stay cleared
-  if (!t) { strokes = mine.concat(strokes); inkDirty = true; say('Draw something a bit bigger.'); return refreshButtons(); }
+  if (!t) { strokes = drawn.concat(strokes); inkDirty = true; say('Draw something a bit bigger.'); return refreshButtons(); }   // the strokes themselves, not the copies
   welcome(t);
   keep(t);
   if (!taughtGrab) { taughtGrab = true; say(t.vehicle ? 'It drives. Grab it, throw it, or tap it.' : 'Grab it, throw it, or tap it.', 5000); }

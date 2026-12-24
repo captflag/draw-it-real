@@ -311,3 +311,51 @@ test('findDetails: eyes and a smile are details of a face; wheels, stacked shape
   const pupil = ring(265, 275, 5);
   assert.equal(findDetails([head, eyeL, pupil]).get(pupil), eyeL, 'a pupil belongs to its eye, the smallest shape that holds it');
 });
+
+// ---- regressions from the third review ----
+
+test('physics: two vehicles head-on turn round at any frame rate, steady or not', () => {
+  const patterns = [() => 1 / 60, i => i % 2 ? 0.033 : 0.016, i => i % 4 ? 1 / 60 : 2 / 60, i => i % 3 ? 1 / 120 : 1 / 60, i => (0.75 + (i * 37 % 50) / 100) / 60];
+  for (const [k, dtOf] of patterns.entries()) {
+    const w = world({ W: 1000 });
+    const a = makeBody({ x: 300, floor: 500, w: 180, h: 90, vehicle: true, dir: 1 }), b = makeBody({ x: 700, floor: 500, w: 180, h: 90, vehicle: true, dir: -1 });
+    b.spin = Math.PI; a.age = b.age = 1;
+    let time = 0, met = null, turned = null;
+    for (let i = 0; time < 20 && turned === null; i++) {
+      const dt = dtOf(i); time += dt;
+      stepPhysics(a, dt, w); stepPhysics(b, dt, w); collide([a, b]);
+      if (met === null && b.x - a.x < 200) met = time;
+      if (met !== null && (a.dir !== 1 || b.dir !== -1)) turned = time - met;
+    }
+    assert.ok(turned !== null && turned < 4, `frame pattern ${k}: ${turned === null ? 'never turned' : 'turned after ' + turned.toFixed(1) + ' s'}`);
+  }
+});
+
+test('physics: a lone vehicle never turns round in open space, and one wider than the screen does not twitch', () => {
+  const t = makeBody({ x: 500, floor: 500, w: 180, h: 90, vehicle: true, dir: 1 }), w = world({ W: 4000 });
+  for (let i = 0; i < 600; i++) stepPhysics(t, i % 3 ? 1 / 120 : 1 / 30, w);
+  assert.equal(t.dir, 1);
+  const wide = makeBody({ x: 195, floor: 500, w: 390, h: 90, vehicle: true, dir: 1 });
+  let flips = 0, dir = wide.dir;
+  for (let i = 0; i < 20 * 60; i++) { stepPhysics(wide, 1 / 60, world({ W: 390 })); if (wide.dir !== dir) { flips++; dir = wide.dir; } }
+  assert.ok(flips <= 1, `flipped ${flips} times`);
+});
+
+test('physics: a vehicle sliding downhill never reports more than its drive speed', () => {
+  const t = makeBody({ x: 300, floor: 500, w: 180, h: 90, vehicle: true, dir: 1 });
+  let fastest = 0;
+  for (let i = 0; i < 300; i++) { stepPhysics(t, 1 / 60, world({ W: 4000, gx: 1 })); fastest = Math.max(fastest, Math.abs(t.vx)); }
+  assert.ok(fastest <= 190.001, `reported ${fastest.toFixed(0)}`);
+});
+
+test('physics: a toy taller than the screen can still hop, and a soft landing on an edge rests first', () => {
+  const tall = makeBody({ x: 400, floor: 380, w: 200, h: 800 });
+  let top = 0;
+  for (let i = 0; i < 6 * 120; i++) { stepPhysics(tall, 1 / 120, world({ W: 844, H: 390 })); top = Math.max(top, tall.z); }
+  assert.ok(top > 100, `hop height ${top.toFixed(0)}`);
+  const L = { y: 300, x0: 300, x1: 500, solid: true, dead: false };
+  const t = makeBody({ x: 400, floor: 550, w: 60, h: 60 });
+  t.z = 250.4; t.vz = -1; t.rest = -5;                    // falling very slowly, already past its rest time, a hair above the edge
+  for (let i = 0; i < 12 && !t.ledge; i++) stepPhysics(t, 1 / 120, world({ ledges: [L] }));
+  assert.ok(t.ledge === L && t.z === 0 && t.vz === 0 && t.rest > 0.2, 'caught, at rest, and waiting before the next hop');
+});

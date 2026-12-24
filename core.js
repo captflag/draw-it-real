@@ -159,12 +159,15 @@ export function stepPhysics(t, dt, world, on = {}) {
     t.z += t.vz * dt; t.x += t.vx * dt;
     if (t.x < half) { t.x = half; t.vx = Math.abs(t.vx) * 0.6; }
     if (t.x > W - half) { t.x = W - half; t.vx = -Math.abs(t.vx) * 0.6; }
-    if (t.vz > 0 && t.ground - t.z - t.h / 2 < 0) t.vz *= -0.5;   // half off the top of the screen: bounce back, never gone for long
+    // half off the top of the screen and higher than its own hop: bounce back, never gone for long.
+    // (A toy taller than the screen, or on an edge near the top, must still be able to hop.)
+    if (t.vz > 0 && t.ground - t.z - t.h / 2 < 0 && t.z > t.jump * t.jump / (2 * GRAVITY)) t.vz *= -0.5;
     if (t.vz < 0 && !t.ledge) {                      // falling: did the feet just pass a real edge?
       const feet = t.ground - t.z;
       for (const L of ledges)
         if (L.solid && L.y < t.floor - 24 && feetBefore <= L.y && feet >= L.y && t.x >= L.x0 && t.x <= L.x1) {
           t.ledge = L; t.ground = L.y; t.z = 0;
+          t.rest = 0.25 + Math.random() * 0.5;       // rest here like after any landing, however gently it was caught
           on.ledge?.(t, L);
           break;
         }
@@ -191,12 +194,14 @@ export function stepPhysics(t, dt, world, on = {}) {
       if (Math.abs(gx) <= 0.15) { if (t.x <= half + 4) t.dir = 1; else if (t.x >= W - half - 4) t.dir = -1; }
       const from = t.x;
       t.x = clamp(t.x + (DRIVE * Math.cos(t.spin) + t.slide) * dt, half, W - half);
-      t.vx = dt > 0 ? (t.x - from) / dt : 0;         // its real speed: against a wall that is zero, so it does not shove other toys
-      if (Math.abs(gx) <= 0.15) {                    // blocked (pushed back every frame by a toy in its way): after a moment, turn round
-        t.stall = Math.abs(t.x - t.lastX) < 0.3 * DRIVE * dt ? t.stall + dt : 0;
-        if (t.stall > 0.8) { t.dir = -t.dir; t.stall = 0; }
-      }
-      t.lastX = t.x;
+      // its real speed: against a wall that is zero, so it does not shove other toys. Capped at its own drive speed,
+      // so sliding downhill on a tilted phone does not count as ramming whatever it touches.
+      t.vx = dt > 0 ? clamp((t.x - from) / dt, -DRIVE, DRIVE) : 0;
+      // Blocked: it has not got 12 px away from where it last made progress (a toy in its way pushes it back every
+      // frame). After 0.8 s of that, turn round. Measured in distance and seconds, not per frame, so it works at any
+      // frame rate. At a wall the rule above already decides, and a tilted phone parks it on purpose.
+      if (Math.abs(gx) > 0.15 || Math.abs(t.x - t.lastX) > 12) { t.lastX = t.x; t.stall = 0; }
+      else if ((t.stall += dt) > 0.8) { t.stall = 0; if (t.x > half + 4 && t.x < W - half - 4) t.dir = -t.dir; }
       if (Math.random() < dt * 3) t.sv -= 1 + Math.random() * 1.6;   // bumps in the road
     } else {
       t.x = clamp(t.x + t.slide * dt, half, W - half);

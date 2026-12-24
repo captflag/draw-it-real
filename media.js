@@ -159,7 +159,12 @@ function snapshot(canvas, ink) {                        // the 3D picture is onl
   // fit, never stretch: a video keeps the shape it started with, so after the phone is rotated the picture gets bars
   const k = Math.min(canvas.width / src.width, canvas.height / src.height), w = src.width * k, h = src.height * k;
   const x = (canvas.width - w) / 2, y = (canvas.height - h) / 2;
-  if (x > 0.5 || y > 0.5) { g.fillStyle = '#000'; g.fillRect(0, 0, canvas.width, canvas.height); }
+  if (x < 2 && y < 2) {                               // same shape, give or take rounding: fill the frame, no hairline bars
+    g.drawImage(src, 0, 0, canvas.width, canvas.height);
+    g.drawImage(ink, 0, 0, canvas.width, canvas.height);
+    return;
+  }
+  g.fillStyle = '#000'; g.fillRect(0, 0, canvas.width, canvas.height);
   g.drawImage(src, x, y, w, h);
   g.drawImage(ink, x, y, w, h);
 }
