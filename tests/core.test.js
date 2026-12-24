@@ -1,0 +1,188 @@
+// Run with: npm test   (or: node --test)
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { poisson, weld, smooth, findWheels, makeBody, stepPhysics, leaveLedge, collide, tiltToGravity,
+  findLedges, trackLedges, encodeToy, decodeToy, nextPrompt, PROMPTS, COLOURS, GRAVITY } from '../core.js';
+
+const pen = (pts, col) => Object.assign(pts, { col, c: col });
+const ring = (cx, cy, r, col = COLOURS[0], n = 40) => pen(Array.from({ length: n + 1 }, (_, i) => [cx + r * Math.cos(i * 2 * Math.PI / n), cy + r * Math.sin(i * 2 * Math.PI / n)]), col);
+const box = (x0, y0, x1, y1, col = COLOURS[1]) => pen([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]], col);
+const world = (extra = {}) => ({ W: 800, H: 600, gx: 0, gy: 1, ledges: [], ...extra });
+const run = (t, seconds, w, on) => { for (let i = 0; i < seconds * 120; i++) stepPhysics(t, 1 / 120, w, on); };
+
+test('poisson: a disc inflates to a half-sphere', () => {
+  const G = 64, R = 20, cover = new Uint8Array(G * G);
+  for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) if (Math.hypot(x - 32, y - 32) <= R) cover[y * G + x] = 255;
+  const P = poisson(cover, G);
+  const peak = Math.sqrt(Math.max(...P));
+  assert.ok(Math.abs(peak - R) < 2.5, `peak height ${peak} should be about ${R}`);
+  assert.equal(P[0], 0);
+});
+
+test('weld: shared corners become one vertex', () => {
+  const { pos, index } = weld(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]));
+  assert.equal(pos.length / 3, 4);
+  assert.deepEqual([...index], [0, 1, 2, 1, 3, 2]);
+});
+
+test('smooth: keeps a closed shape finite and about the same size', async () => {
+  const pos = new Float32Array([1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1]);
+  const idx = new Uint32Array([0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5]);
+  await smooth(pos, idx, 4);
+  for (const v of pos) assert.ok(Number.isFinite(v) && Math.abs(v) < 2);
+  assert.ok(Math.abs(pos[0]) > 0.3, 'did not collapse');
+});
+
+test('findWheels: a car has two, a snowman, a face and a unicycle have none', () => {
+  const car = [box(100, 100, 400, 200), ring(170, 220, 40), ring(330, 220, 40)];
+  const wheels = findWheels(car);
+  assert.equal(wheels.length, 2);
+  assert.ok(wheels[0].cx < wheels[1].cx && Math.abs(wheels[0].r - 40) < 3);
+  assert.equal(findWheels([ring(300, 400, 90), ring(300, 270, 60)]), null, 'snowman: circles are stacked');
+  assert.equal(findWheels([ring(300, 300, 100), ring(265, 275, 13), ring(335, 275, 13)]), null, 'face: eyes are in the top half');
+  assert.equal(findWheels([box(100, 100, 400, 200), ring(250, 220, 40)]), null, 'one wheel is not a vehicle');
+  assert.equal(findWheels([ring(170, 220, 40), ring(330, 220, 40)]), null, 'wheels need a body');
+});
+
+test('physics: a toy hops, comes back down, and stays on screen', () => {
+  const t = makeBody({ x: 400, floor: 500, w: 100, h: 100 }), w = world();
+  let top = 0;
+  for (let i = 0; i < 20 * 120; i++) { stepPhysics(t, 1 / 120, w); top = Math.max(top, t.z); assert.ok(t.z >= 0 && t.x >= 50 && t.x <= 750); }
+  assert.ok(top > 30 && top < 200, `hop height ${top}`);
+});
+
+test('physics: a thrown toy bounces off walls and the floor, then settles', () => {
+  const t = makeBody({ x: 400, floor: 500, w: 100, h: 100 }), hits = [];
+  Object.assign(t, { z: 300, vx: 2000, vz: 500 });
+  run(t, 0.6, world(), { thud: h => hits.push(h) });
+  assert.ok(t.x <= 750);
+  run(t, 3, world(), { thud: h => hits.push(h) });
+  assert.ok(hits.length >= 1, 'a hard landing makes a thud');
+  assert.ok(t.z < 200);
+});
+
+test('physics: a vehicle drives, turns round at the wall and its wheels roll', () => {
+  const t = makeBody({ x: 400, floor: 500, w: 200, h: 100, vehicle: true }), w = world();
+  run(t, 1, w);
+  assert.ok(t.x > 500 && t.roll > 100 && t.z === 0);
+  run(t, 2, w);
+  assert.equal(t.dir, -1);
+  assert.ok(Math.abs(Math.cos(t.spin) + 1) < 0.05, 'faces left after the U-turn');
+});
+
+test('physics: tilting the phone slides toys downhill and weakens gravity when it lies flat', () => {
+  const t = makeBody({ x: 400, floor: 500, w: 100, h: 100, dir: 1 });
+  t.rest = 99;                                           // no hopping during this test
+  run(t, 1, world({ gx: 0.5 }));
+  assert.ok(t.x > 450, `slid to ${t.x}`);
+  const a = makeBody({ x: 400, floor: 500, w: 100, h: 100 }), b = makeBody({ x: 400, floor: 500, w: 100, h: 100 });
+  a.z = b.z = 300; a.rest = b.rest = 99;
+  run(a, 0.3, world({ gy: 1 })); run(b, 0.3, world({ gy: 0.35 }));
+  assert.ok(b.z > a.z + 20, 'falls slower when gravity points into the screen');
+});
+
+test('physics: a falling toy lands on a real edge, follows it, and falls off its end', () => {
+  const L = { y: 300, x0: 300, x1: 500, solid: true, dead: false };
+  const t = makeBody({ x: 400, floor: 550, w: 60, h: 60 });
+  let landed = 0;
+  t.z = 400; t.rest = 99;
+  run(t, 2, world({ ledges: [L] }), { ledge: () => landed++ });
+  assert.equal(landed, 1);
+  assert.equal(t.ledge, L);
+  assert.equal(t.ground, 300);
+  L.y = 320; run(t, 0.05, world({ ledges: [L] }));
+  assert.equal(t.ground, 320, 'follows the edge when the picture moves');
+  t.x = 600; t.z = 0; t.vz = 0; run(t, 0.05, world({ ledges: [L] }));
+  assert.equal(t.ledge, null);
+  assert.ok(t.z > 150, 'now high above its own floor, so it falls');
+  const u = makeBody({ x: 400, floor: 550, w: 60, h: 60 });
+  u.z = 400; u.rest = 99;
+  run(u, 2, world({ ledges: [{ ...L, solid: false }] }));
+  assert.equal(u.ledge, null, 'an edge seen only once is ignored');
+});
+
+test('leaveLedge keeps the feet where they are', () => {
+  const t = makeBody({ x: 0, floor: 500, w: 50, h: 50 });
+  t.ledge = {}; t.ground = 300; t.z = 20;
+  leaveLedge(t);
+  assert.equal(t.ground - t.z, 280);
+});
+
+test('collide: toys push apart and bounce; a carried toy is not moved', () => {
+  const a = makeBody({ x: 380, floor: 500, w: 100, h: 100 }), b = makeBody({ x: 420, floor: 500, w: 100, h: 100 });
+  a.age = b.age = 1; a.z = b.z = 100; a.vx = 300; b.vx = -300;
+  let speed = 0;
+  collide([a, b], { bump: s => { speed = s; } });
+  assert.ok(a.vx < 0 && b.vx > 0 && b.x - a.x > 40);
+  assert.ok(Math.abs(speed - 600) < 1);
+  const c = makeBody({ x: 380, floor: 500, w: 100, h: 100 }), d = makeBody({ x: 420, floor: 500, w: 100, h: 100 });
+  c.age = d.age = 1; c.held = true; c.vx = 400;
+  collide([c, d]);
+  assert.equal(c.x, 380);
+  assert.ok(d.x > 420 && d.dir === 1);
+});
+
+test('tiltToGravity: upright, flat, rolled, and landscape', () => {
+  const near = (v, want) => assert.ok(Math.abs(v - want) < 0.02, `${v} should be about ${want}`);
+  let g = tiltToGravity(90, 0); near(g.gx, 0); near(g.gy, 1);
+  g = tiltToGravity(0, 0); near(g.gx, 0); near(g.gy, 0.35);
+  g = tiltToGravity(60, 30); assert.ok(g.gx > 0.2 && g.gy > 0.9, 'right side lower: pull to the right');
+  g = tiltToGravity(60, -30); assert.ok(g.gx < -0.2);
+  g = tiltToGravity(0, -90, 90); near(g.gx, 0); near(g.gy, 1);   // held sideways, top of the phone pointing left
+  assert.equal(GRAVITY, 1800);
+});
+
+test('findLedges: finds a long table edge, ignores short edges and plain noise', () => {
+  const w = 80, h = 120, img = new Uint8Array(w * h).fill(60);
+  for (let y = 70; y < h; y++) for (let x = 10; x < 70; x++) img[y * w + x] = 190;   // a bright table from row 70 down
+  for (let y = 20; y < 30; y++) for (let x = 30; x < 40; x++) img[y * w + x] = 230;   // a small bright box
+  const found = findLedges(img, w, h);
+  assert.equal(found.length, 1);
+  assert.ok(Math.abs(found[0].y - 69) <= 2 && found[0].x0 <= 12 && found[0].x1 >= 67, JSON.stringify(found[0]));
+  let seed = 7;
+  const noise = Uint8Array.from({ length: w * h }, () => 100 + ((seed = seed * 16807 % 2147483647) % 30));
+  assert.equal(findLedges(noise, w, h).length, 0);
+});
+
+test('trackLedges: solid after two sightings, follows movement, gone after three misses', () => {
+  let known = trackLedges([], [{ y: 300, x0: 100, x1: 400 }]);
+  assert.equal(known[0].solid, false);
+  known = trackLedges(known, [{ y: 304, x0: 100, x1: 400 }]);
+  known = trackLedges(known, [{ y: 308, x0: 100, x1: 400 }]);
+  assert.equal(known.length, 1);
+  assert.ok(known[0].solid && known[0].y > 300 && known[0].y <= 308);
+  const edge = known[0];
+  for (let i = 0; i < 3; i++) known = trackLedges(known, []);
+  assert.ok(edge.dead);
+  assert.equal(known.length, 0);
+});
+
+test('toy text: survives a round trip, and rejects anything that is not a toy', () => {
+  const strokes = [pen(Array.from({ length: 200 }, (_, i) => [50 + i, 80 + 40 * Math.sin(i / 20)]), COLOURS[3]), ring(120, 300, 60, COLOURS[7])];
+  const text = encodeToy({ look: 'Glass', strokes });
+  assert.match(text, /^[A-Za-z0-9_-]+$/);
+  assert.ok(text.length < 400);
+  const toy = decodeToy(text);
+  assert.equal(toy.look, 'Glass');
+  assert.equal(toy.strokes.length, 2);
+  assert.equal(toy.strokes[0].c, COLOURS[3]);
+  assert.equal(toy.strokes[1].c, COLOURS[7]);
+  assert.equal(toy.strokes[0].length, 80, 'long strokes are thinned');
+  assert.ok(Math.abs(toy.w - 199) <= 1 && Math.abs(toy.h - 320) <= 1);
+  const first = toy.strokes[0][0], last = toy.strokes[0][79];
+  assert.ok(Math.abs(first[0]) < 1.5 && Math.abs(last[0] - 199) < 1.5, 'ends are kept');
+  assert.equal(encodeToy({ look: toy.look, strokes: toy.strokes.map(s => pen(s, s.c)) }), text, 'stable when saved again');
+  for (const bad of ['', 'hello', '!!!', text.slice(0, -6), text + 'AAAA', 'AQ', null, undefined, 'A'.repeat(20000)])
+    assert.equal(decodeToy(bad), null, `should reject ${String(bad).slice(0, 12)}`);
+  const wrongVersion = 'Ag' + text.slice(2);
+  assert.equal(decodeToy(wrongVersion), null);
+});
+
+test('prompts: offered in order, skipping what the device cannot do', () => {
+  assert.equal(nextPrompt([]).id, 'wheels');
+  assert.equal(nextPrompt(['wheels', 'colours', 'bump']).id, 'glass', 'no tilt sensor: skip the tilt prompt');
+  assert.equal(nextPrompt(['wheels', 'colours', 'bump'], { tilt: true }).id, 'tilt');
+  assert.equal(nextPrompt(PROMPTS.map(p => p.id), { tilt: true, ledges: true }), null);
+  assert.ok(PROMPTS.find(p => p.id === 'wheels').done({ type: 'made', wheels: 2 }));
+  assert.ok(!PROMPTS.find(p => p.id === 'bump').done({ type: 'bump', speed: 100 }));
+});

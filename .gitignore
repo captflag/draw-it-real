@@ -2,7 +2,11 @@
 !.gitignore
 !index.html
 !app.js
+!core.js
+!scene.js
+!media.js
 !sw.js
+!package.json
 !manifest.webmanifest
 !icon-180.png
 !icon-512.png
@@ -10,3 +14,7 @@
 !README.md
 !vendor/
 !vendor/**
+!tests/
+!tests/**
+!.github/
+!.github/**
