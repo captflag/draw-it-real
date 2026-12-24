@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Draw it real</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: linear-gradient(#44566f, #1b212d);
+    font: 15px system-ui, sans-serif; color: #fff; touch-action: none; user-select: none; -webkit-user-select: none; }
+  video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; }
+  video.mirror { transform: scaleX(-1); }
+  #bar { position: fixed; left: 0; right: 0; bottom: max(12px, env(safe-area-inset-bottom)); display: flex; gap: 8px;
+    justify-content: center; flex-wrap: wrap; padding: 0 8px; }
+  button { min-height: 44px; padding: 0 16px; border: 0; border-radius: 22px; font: inherit; color: #fff;
+    background: rgba(20, 22, 30, .62); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+  button.main { background: #ff5a36; font-weight: 600; }
+  button.on { background: #2f7df6; }
+  #msg { position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); max-width: 90%;
+    padding: 8px 14px; border-radius: 14px; background: rgba(20, 22, 30, .62); text-align: center; pointer-events: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="gl"></canvas>
+<canvas id="ink"></canvas>
+<div id="msg">Draw anything with your finger, then tap “Make it real”.</div>
+<div id="bar">
+  <button id="make" class="main">Make it real</button>
+  <button id="mat">Material: Plastic</button>
+  <button id="clear">Clear</button>
+  <button id="flip">Flip camera</button>
+  <button id="air">Air draw</button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const $ = id => document.getElementById(id);
+const video = $('cam'), ink = $('ink'), ctx = ink.getContext('2d'), msg = $('msg');
+const say = text => { msg.textContent = text; msg.style.display = text ? '' : 'none'; };
+
+// ---------- 3D scene: 1 world unit = 1 screen pixel, origin at screen centre ----------
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture; // studio reflections
+scene.environmentIntensity = 0.75;
+const sun = new THREE.DirectionalLight(0xffffff, 1.3);
+sun.position.set(-1, 1.4, 1.6);
+scene.add(sun);
+const FOV = 30, camera = new THREE.PerspectiveCamera(FOV, 1, 10, 10000);
+let W = 0, H = 0;
+function resize() {
+  W = innerWidth; H = innerHeight;
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(W, H, false);
+  camera.aspect = W / H;
+  camera.position.z = H / 2 / Math.tan(FOV * Math.PI / 360);
+  camera.far = camera.position.z * 3;
+  camera.updateProjectionMatrix();
+  ink.width = W * dpr; ink.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- materials ----------
+const MATERIALS = {
+  Plastic: { roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.1 },
+  Clay:    { roughness: 0.95 },
+  Metal:   { metalness: 1, roughness: 0.18 },
+  Glass:   { roughness: 0.03, clearcoat: 1, transparent: true, opacity: 0.4, envMapIntensity: 1.8 },
+  // ponytail: glass is see-through, not refracting; true refraction needs the camera picture inside the 3D scene
+};
+let matName = 'Plastic';
+const makeMaterial = hue => new THREE.MeshPhysicalMaterial({ color: new THREE.Color().setHSL(hue, 0.9, 0.45), transparent: true, ...MATERIALS[matName] })  // transparent: drawn after the shadows;
+
+// ---------- drawing -> 3D mesh ----------
+const G = 96;                                        // grid cells per side (and per depth)
+const cubes = new MarchingCubes(G, new THREE.MeshBasicMaterial(), false, false, 300000);  // only used as a mesh builder, never shown
+
+/** Inflate the drawn strokes like a balloon and return a closed, smooth 3D mesh geometry. */
+function inflate(strokes) {
+  const pts = strokes.flat();
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const w = x1 - x0, h = y1 - y0, size = Math.max(w, h);
+  if (size < 30) return null;
+  const lineW = Math.max(16, size * 0.06);           // open lines become tubes this thick
+  const cell = (size + lineW) / (G - 10);            // screen pixels per grid cell
+  const ox = (x0 + x1) / 2 - G * cell / 2, oy = (y0 + y1) / 2 - G * cell / 2;
+
+  // 1. silhouette on a small canvas
+  const c = document.createElement('canvas');
+  c.width = c.height = G;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.setTransform(1 / cell, 0, 0, 1 / cell, -ox / cell, -oy / cell);
+  g.lineWidth = lineW; g.lineJoin = g.lineCap = 'round'; g.fillStyle = g.strokeStyle = '#fff';
+  for (const s of strokes) {
+    if (s.length < 2) continue;
+    g.beginPath();
+    s.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]));
+    const a = s[0], b = s[s.length - 1];
+    if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.25 * size) { g.closePath(); g.fill(); }  // ends meet: a closed shape
+    g.stroke();
+  }
+  const alpha = g.getImageData(0, 0, G, G).data;
+
+  // 2. Poisson solve inside the silhouette: P = (half-thickness)^2, so a circle becomes a true sphere
+  let P = new Float32Array(G * G);
+  for (let it = 0; it < 300; it++)
+    for (let y = 1; y < G - 1; y++)
+      for (let x = 1, i = y * G + 1; x < G - 1; x++, i++)
+        if (alpha[i * 4 + 3]) P[i] += 1.9 * (((P[i - 1] + P[i + 1] + P[i - G] + P[i + G]) / 4 + 1) * alpha[i * 4 + 3] / 255 - P[i]);  // partly covered edge cells count partly: smooth outline
+  const blur = new Float32Array(G * G);              // soften the pixel staircase along the outline
+  for (let y = 1; y < G - 1; y++)
+    for (let x = 1, i = y * G + 1; x < G - 1; x++, i++)
+      blur[i] = (P[i] * 4 + (P[i - 1] + P[i + 1] + P[i - G] + P[i + G]) * 2 + P[i - G - 1] + P[i - G + 1] + P[i + G - 1] + P[i + G + 1]) / 16;
+  P = blur;
+
+  // 3. surface where depth^2 == P, front and back, polygonised by marching cubes
+  cubes.reset();
+  for (let k = 0; k < G; k++) {
+    const z = k - G / 2;
+    for (let j = 0; j < G; j++)
+      for (let i = 0; i < G; i++)
+        cubes.field[i + j * G + k * G * G] = P[i + (G - 1 - j) * G] - z * z;
+  }
+  cubes.isolation = 0.3;
+  cubes.update();
+  const n = cubes.geometry.drawRange.count;
+  let geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(cubes.geometry.attributes.position.array.slice(0, n * 3), 3));
+  geo = smooth(mergeVertices(geo, 1e-4));
+  const scale = G * cell / 2;                        // marching cubes works in a -1..1 box
+  geo.scale(scale, scale, scale);
+  geo.translate(0, h / 2, 0);                        // pivot at the "feet"
+  return { geo, w, h, x: (x0 + x1) / 2, ground: y1 };
+}
+
+/** Taubin smoothing: irons out the grid's staircase without shrinking the shape. Expects an indexed geometry. */
+function smooth(geo, rounds = 12) {
+  const pos = geo.attributes.position.array, idx = geo.index.array, nv = pos.length / 3;
+  const next = new Float32Array(pos.length), count = new Uint16Array(nv);
+  for (let r = 0; r < rounds * 2; r++) {
+    const f = r % 2 ? -0.53 : 0.5;                   // shrink step, then inflate step
+    next.fill(0); count.fill(0);
+    for (let t = 0; t < idx.length; t += 3)
+      for (let e = 0; e < 3; e++) {
+        const a = idx[t + e], b = idx[t + (e + 1) % 3]; // each edge appears once per direction on a closed mesh
+        next[a * 3] += pos[b * 3]; next[a * 3 + 1] += pos[b * 3 + 1]; next[a * 3 + 2] += pos[b * 3 + 2];
+        count[a]++;
+      }
+    for (let v = 0; v < nv; v++) {
+      if (!count[v]) continue;
+      for (let c = 0; c < 3; c++) pos[v * 3 + c] += f * (next[v * 3 + c] / count[v] - pos[v * 3 + c]);
+    }
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// ---------- living things ----------
+const GRAVITY = 1800, SPEED = 160, MAX_THINGS = 5;
+const shadowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'), grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(0,0,0,.55)'); grad.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+})();
+const things = [];
+let born = 0;
+
+function addThing(strokes) {
+  const built = inflate(strokes);
+  if (!built) return false;
+  const t = { ...built, hue: Math.random(), vx: SPEED * (Math.random() < 0.5 ? -1 : 1), z: 0, vz: 0, s: 0, sv: 0, tilt: 0, rest: 0.7, age: 0, lane: (born++ % MAX_THINGS - 2) * 130 };  // own depth lane: things pass in front of each other, not through
+  t.jump = Math.sqrt(2 * GRAVITY * Math.min(170, Math.max(40, 0.45 * t.h)));
+  t.mesh = new THREE.Mesh(t.geo, makeMaterial(t.hue));
+  t.shadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthTest: false, depthWrite: false }));
+  t.shadow.renderOrder = -1;
+  scene.add(t.shadow, t.mesh);
+  things.push(t);
+  while (things.length > MAX_THINGS) removeThing(things.shift());
+  return true;
+}
+function removeThing(t) {
+  scene.remove(t.mesh, t.shadow);
+  t.geo.dispose(); t.mesh.material.dispose(); t.shadow.geometry.dispose(); t.shadow.material.dispose();
+}
+
+function step(t, dt) {
+  t.age += dt;
+  if (t.z <= 0 && t.vz <= 0) {                        // standing
+    if ((t.rest -= dt) <= 0) { t.vz = t.jump; t.z = 1e-3; }
+  } else {                                            // in the air
+    t.vz -= GRAVITY * dt; t.z += t.vz * dt; t.x += t.vx * dt;
+    if (t.z <= 0) { t.z = t.vz = 0; t.sv -= 5; t.rest = 0.25; }  // landed: squash
+  }
+  if (t.x > W - t.w / 2) t.vx = -SPEED; else if (t.x < t.w / 2) t.vx = SPEED;
+  t.sv += (-300 * t.s - 14 * t.sv) * dt;
+  t.s = Math.min(0.35, Math.max(-0.35, t.s + t.sv * dt));
+  const lean = t.z > 0 ? -0.18 * Math.sign(t.vx) * t.vz / t.jump : 0;
+  t.tilt += (lean - t.tilt) * Math.min(1, 12 * dt);
+
+  const grow = Math.min(1, t.age / 0.5);              // the flat sketch inflates over half a second
+  const stretch = t.s + (t.z > 0 ? 0.1 * Math.abs(t.vz) / t.jump : 0);
+  const f = 1 - t.lane / camera.position.z;          // cancel perspective, so a thing stays where and as big as it was drawn
+  t.mesh.position.set((t.x - W / 2) * f, (H / 2 - t.ground + t.z) * f, t.lane);
+  t.mesh.rotation.set(0, Math.sin(t.age * 1.3) * 0.7 * grow, t.tilt);   // slow turn, so you see it is solid
+  t.mesh.scale.set((1 - stretch) * f, (1 + stretch) * f, (0.05 + 0.95 * grow) * f);
+  const k = 1 / (1 + t.z / 150);                      // higher up -> smaller, fainter shadow
+  t.shadow.position.set(t.x - W / 2, H / 2 - t.ground, 0);
+  t.shadow.scale.set(t.w * 1.1 * k, t.w * 0.24 * k, 1);
+  t.shadow.material.opacity = k;
+}
+
+// ---------- finger / mouse drawing ----------
+let strokes = [], drawing = false;
+ink.addEventListener('pointerdown', e => { drawing = true; ink.setPointerCapture(e.pointerId); strokes.push([[e.clientX, e.clientY]]); say(''); });
+ink.addEventListener('pointermove', e => { if (drawing) strokes[strokes.length - 1].push([e.clientX, e.clientY]); });
+for (const type of ['pointerup', 'pointercancel']) ink.addEventListener(type, () => { drawing = false; });
+
+function drawInk(cursor) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.lineJoin = ctx.lineCap = 'round';
+  for (const [width, color, glow] of [[10, 'rgba(80,200,255,.55)', 24], [3.5, '#fff', 0]]) {
+    ctx.lineWidth = width; ctx.strokeStyle = color; ctx.shadowColor = '#4cf'; ctx.shadowBlur = glow;
+    for (const s of strokes) {
+      if (s.length < 2) continue;
+      ctx.beginPath();
+      s.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+      ctx.stroke();
+    }
+  }
+  ctx.shadowBlur = 0;
+  if (cursor) {
+    ctx.fillStyle = cursor.pinch ? '#ffc83c' : 'rgba(255,255,255,.7)';
+    ctx.beginPath(); ctx.arc(cursor.x, cursor.y, 9, 0, 7); ctx.fill();
+  }
+}
+
+// ---------- device camera as the background ----------
+let facing = 'environment', stream = null, mirrored = false;
+async function startCamera() {
+  stream?.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    mirrored = stream.getVideoTracks()[0].getSettings().facingMode !== 'environment';  // selfie cams and laptop webcams act like a mirror
+    video.classList.toggle('mirror', mirrored);
+  } catch (err) {
+    say(navigator.mediaDevices ? 'No camera (' + err.name + '). You can still draw.' : 'The camera needs an https:// address. You can still draw.');
+  }
+}
+
+// ---------- optional: draw in the air by pinching (hand tracking) ----------
+let hands = null, airOn = false, pinching = false, tip = null;
+async function toggleAir() {
+  airOn = !airOn;
+  $('air').classList.toggle('on', airOn);
+  if (airOn && !hands) {
+    say('Loading hand tracking…');
+    try {
+      const mp = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+      const files = await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+      hands = await mp.HandLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: 'GPU' },
+        runningMode: 'VIDEO', numHands: 1,
+      });
+      say('Pinch thumb and index finger in front of the camera to draw.');
+    } catch (err) {
+      airOn = false; $('air').classList.remove('on');
+      say('Hand tracking could not load (' + err.message + ').');
+    }
+  }
+}
+function trackHand() {
+  if (!airOn || !hands || video.readyState < 2) return null;
+  const lm = hands.detectForVideo(video, performance.now()).landmarks[0];
+  if (!lm) { pinching = false; tip = null; return null; }
+  // video pixel -> screen pixel, matching CSS object-fit: cover (and the mirror flip)
+  const k = Math.max(W / video.videoWidth, H / video.videoHeight);
+  const at = i => {
+    const x = lm[i].x * video.videoWidth * k + (W - video.videoWidth * k) / 2;
+    return [mirrored ? W - x : x, lm[i].y * video.videoHeight * k + (H - video.videoHeight * k) / 2];
+  };
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const ratio = dist(at(4), at(8)) / (dist(at(0), at(9)) + 1e-6);   // thumb-to-index gap relative to hand size
+  const was = pinching;
+  pinching = ratio < (pinching ? 0.45 : 0.3);                        // two thresholds stop flicker
+  const p = at(8);
+  tip = tip ? [tip[0] * 0.5 + p[0] * 0.5, tip[1] * 0.5 + p[1] * 0.5] : p;  // smooth jitter
+  if (pinching) {
+    if (!was) strokes.push([]);
+    strokes[strokes.length - 1].push(tip);
+  }
+  return { x: tip[0], y: tip[1], pinch: pinching };
+}
+
+// ---------- buttons and keys ----------
+function make() {
+  if (addThing(strokes)) { strokes = []; say(''); }
+  else say('Draw something a bit bigger first.');
+}
+function clearAll() { strokes = []; things.splice(0).forEach(removeThing); }
+function nextMaterial() {
+  const names = Object.keys(MATERIALS);
+  matName = names[(names.indexOf(matName) + 1) % names.length];
+  $('mat').textContent = 'Material: ' + matName;
+  for (const t of things) { t.mesh.material.dispose(); t.mesh.material = makeMaterial(t.hue); }
+}
+$('make').onclick = make;
+$('clear').onclick = clearAll;
+$('mat').onclick = nextMaterial;
+$('air').onclick = toggleAir;
+$('flip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera(); };
+addEventListener('keydown', e => {
+  if (e.key === ' ') make(); else if (e.key === 'c') clearAll(); else if (e.key === 'm') nextMaterial();
+});
+
+// ---------- main loop ----------
+let last = performance.now();
+renderer.setAnimationLoop(now => {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  const cursor = trackHand();
+  for (const t of things) step(t, dt);
+  drawInk(cursor);
+  renderer.render(scene, camera);
+});
+
+// ---------- self-check: open index.html?demo (no camera needed) ----------
+if (location.search.includes('demo')) {
+  const ring = (cx, cy, r) => Array.from({ length: 41 }, (_, i) => [cx + r * Math.cos(i * Math.PI / 20), cy + r * Math.sin(i * Math.PI / 20)]);
+  const t0 = performance.now();
+  const ball = inflate([ring(300, 300, 100)]);
+  console.log('build ms', Math.round(performance.now() - t0), 'vertices', ball.geo.attributes.position.count);
+  ball.geo.computeBoundingBox();
+  const b = ball.geo.boundingBox, depth = b.max.z, width = (b.max.x - b.min.x) / 2;
+  const ok = Math.abs(depth - 100) < 12 && Math.abs(width - 100) < 12 && Math.abs(b.min.z + depth) < 2;
+  console.log(ok ? 'demo ok' : 'DEMO FAILED', { depth, width, back: b.min.z });   // a drawn circle must become a sphere
+  document.title = ok ? 'demo ok' : 'DEMO FAILED';
+  const cx = W / 2, cy = H / 2, u = Math.min(W, H) / 6;
+  addThing([ring(cx - 2.6 * u, cy + 0.6 * u, 0.8 * u), ring(cx - 2.6 * u, cy - 0.6 * u, 0.5 * u)]);                      // snowman: two strokes
+  addThing([Array.from({ length: 11 }, (_, i) => [cx + (i % 2 ? 0.45 : 1.1) * u * Math.sin(i * Math.PI / 5), cy - (i % 2 ? 0.45 : 1.1) * u * Math.cos(i * Math.PI / 5)])]);  // star
+  addThing([Array.from({ length: 45 }, (_, i) => [cx + 1.6 * u + i * u / 22, cy + 0.6 * u * Math.sin(i / 5)])]);        // open squiggle
+} else {
+  startCamera();
+}
+</script>
+</body>
+</html>
