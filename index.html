@@ -6,16 +6,18 @@
 <title>Draw it real</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: linear-gradient(#44566f, #1b212d);
-    font: 15px system-ui, sans-serif; color: #fff; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+    font: 15px system-ui, sans-serif; color: #fff; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; overscroll-behavior: none; }
   video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
   video { object-fit: cover; }
   video.mirror { transform: scaleX(-1); }
   #bar { position: fixed; left: 0; right: 0; bottom: max(12px, env(safe-area-inset-bottom)); display: flex; gap: 8px;
     justify-content: center; flex-wrap: wrap; padding: 0 8px; }
-  button { min-height: 44px; padding: 0 16px; border: 0; border-radius: 22px; font: inherit; color: #fff;
+  button { min-height: 44px; padding: 0 14px; border: 0; border-radius: 22px; font: inherit; color: #fff;
     background: rgba(20, 22, 30, .62); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
   button.main { background: #ff5a36; font-weight: 600; }
   button.on { background: #2f7df6; }
+  button.rec { background: #e02424; }
+  #film { inset: auto; left: 0; top: 0; width: 1px; height: 1px; opacity: .01; pointer-events: none; }
   #msg { position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); max-width: 90%;
     padding: 8px 14px; border-radius: 14px; background: rgba(20, 22, 30, .62); text-align: center; pointer-events: none; }
 </style>
@@ -30,14 +32,20 @@
 <video id="cam" playsinline muted autoplay></video>
 <canvas id="gl"></canvas>
 <canvas id="ink"></canvas>
-<div id="msg">Draw anything with your finger, then tap “Make it real”.</div>
+<div id="msg">Loading…</div>
 <div id="bar">
   <button id="make" class="main">Make it real</button>
-  <button id="mat">Material: Plastic</button>
+  <button id="undo">Undo</button>
+  <button id="mat">Look: Plastic</button>
   <button id="clear">Clear</button>
-  <button id="flip">Flip camera</button>
+  <button id="rec">Record</button>
+  <button id="flip">Flip</button>
   <button id="air">Air draw</button>
 </div>
+<script>
+  // if the 3D library never arrives (offline, blocked), say so instead of sitting on "Loading…"
+  setTimeout(() => { const m = document.getElementById('msg'); if (m.textContent === 'Loading…') m.textContent = 'Could not load. Check your internet connection and reload.'; }, 12000);
+</script>
 
 <script type="module">
 import * as THREE from 'three';
@@ -48,6 +56,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const $ = id => document.getElementById(id);
 const video = $('cam'), ink = $('ink'), ctx = ink.getContext('2d'), msg = $('msg');
 const say = text => { msg.textContent = text; msg.style.display = text ? '' : 'none'; };
+const demo = location.search.includes('demo');
+let inkDirty = true;                                 // the drawing layer is only repainted when it changed
 
 // ---------- 3D scene: 1 world unit = 1 screen pixel, origin at screen centre ----------
 const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
@@ -71,6 +81,7 @@ function resize() {
   camera.updateProjectionMatrix();
   ink.width = W * dpr; ink.height = H * dpr;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  inkDirty = true;
 }
 addEventListener('resize', resize);
 resize();
@@ -92,6 +103,8 @@ const cubes = new MarchingCubes(G, new THREE.MeshBasicMaterial(), false, false, 
 
 /** Inflate the drawn strokes like a balloon and return a closed, smooth 3D mesh geometry. */
 function inflate(strokes) {
+  strokes = strokes.filter(s => s.length > 1);       // a stray tap is not a drawing
+  if (!strokes.length) return null;
   const pts = strokes.flat();
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
@@ -210,6 +223,7 @@ function step(t, dt) {
     t.vz -= GRAVITY * dt; t.z += t.vz * dt; t.x += t.vx * dt;
     if (t.z <= 0) { t.z = t.vz = 0; t.sv -= 5; t.rest = 0.25; }  // landed: squash
   }
+  if (t.ground > H - 4) t.ground = H - 4;            // screen got shorter (phone rotated): stay on it
   if (t.x > W - t.w / 2) t.vx = -SPEED; else if (t.x < t.w / 2) t.vx = SPEED;
   t.sv += (-300 * t.s - 14 * t.sv) * dt;
   t.s = Math.min(0.35, Math.max(-0.35, t.s + t.sv * dt));
@@ -229,10 +243,26 @@ function step(t, dt) {
 }
 
 // ---------- finger / mouse drawing ----------
-let strokes = [], drawing = false;
-ink.addEventListener('pointerdown', e => { drawing = true; ink.setPointerCapture(e.pointerId); strokes.push([[e.clientX, e.clientY]]); say(''); });
-ink.addEventListener('pointermove', e => { if (drawing) strokes[strokes.length - 1].push([e.clientX, e.clientY]); });
-for (const type of ['pointerup', 'pointercancel']) ink.addEventListener(type, () => { drawing = false; });
+let strokes = [];
+const fingers = new Map();                           // pointer id -> the stroke that finger is drawing
+ink.addEventListener('pointerdown', e => {
+  const s = [[e.clientX, e.clientY]];
+  fingers.set(e.pointerId, s); strokes.push(s);
+  ink.setPointerCapture(e.pointerId);
+  say('');
+});
+ink.addEventListener('pointermove', e => {
+  const s = fingers.get(e.pointerId);
+  if (!s) return;
+  const all = e.getCoalescedEvents?.();              // every sample the screen saw, not just one per frame
+  for (const c of all?.length ? all : [e]) s.push([c.clientX, c.clientY]);
+  inkDirty = true;
+});
+for (const type of ['pointerup', 'pointercancel']) ink.addEventListener(type, e => {
+  const s = fingers.get(e.pointerId);
+  fingers.delete(e.pointerId);
+  if (s && s.length < 2) strokes.splice(strokes.indexOf(s), 1);
+});
 
 function drawInk(cursor) {
   ctx.clearRect(0, 0, W, H);
@@ -263,14 +293,27 @@ async function startCamera() {
     await video.play();
     mirrored = stream.getVideoTracks()[0].getSettings().facingMode !== 'environment';  // selfie cams and laptop webcams act like a mirror
     video.classList.toggle('mirror', mirrored);
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    $('flip').hidden = cams.length < 2;
   } catch (err) {
-    say(navigator.mediaDevices ? 'No camera (' + err.name + '). You can still draw.' : 'The camera needs an https:// address. You can still draw.');
+    const why = {
+      NotAllowedError: 'Camera access is blocked. Allow the camera for this site in your browser settings, then reload.',
+      NotFoundError: 'No camera found.',
+      NotReadableError: 'The camera is busy in another app.',
+    };
+    say((navigator.mediaDevices ? why[err.name] || 'Camera problem (' + err.name + ').' : 'The camera needs an https:// address.') + ' You can still draw.');
   }
 }
+document.addEventListener('visibilitychange', () => {  // phones pause the camera when you leave the page
+  if (document.hidden || demo) return;
+  if (stream?.getVideoTracks()[0]?.readyState === 'live') video.play().catch(() => {});
+  else startCamera();
+});
 
 // ---------- optional: draw in the air by pinching (hand tracking) ----------
 let hands = null, airOn = false, pinching = false, tip = null;
 async function toggleAir() {
+  if (!airOn && !stream) return say('Air draw needs the camera.');
   airOn = !airOn;
   $('air').classList.toggle('on', airOn);
   if (airOn && !hands) {
@@ -278,10 +321,11 @@ async function toggleAir() {
     try {
       const mp = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
       const files = await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-      hands = await mp.HandLandmarker.createFromOptions(files, {
-        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: 'GPU' },
+      const open = delegate => mp.HandLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
         runningMode: 'VIDEO', numHands: 1,
       });
+      hands = await open('GPU').catch(() => open('CPU'));   // some phones cannot run it on the graphics chip
       say('Pinch thumb and index finger in front of the camera to draw.');
     } catch (err) {
       airOn = false; $('air').classList.remove('on');
@@ -291,7 +335,9 @@ async function toggleAir() {
 }
 function trackHand() {
   if (!airOn || !hands || video.readyState < 2) return null;
-  const lm = hands.detectForVideo(video, performance.now()).landmarks[0];
+  let lm;
+  try { lm = hands.detectForVideo(video, performance.now()).landmarks[0]; }
+  catch (err) { airOn = false; $('air').classList.remove('on'); say('Hand tracking stopped (' + err.message + ').'); return null; }
   if (!lm) { pinching = false; tip = null; return null; }
   // video pixel -> screen pixel, matching CSS object-fit: cover (and the mirror flip)
   const k = Math.max(W / video.videoWidth, H / video.videoHeight);
@@ -313,39 +359,120 @@ function trackHand() {
 }
 
 // ---------- buttons and keys ----------
+let busy = false;
 function make() {
-  if (addThing(strokes)) { strokes = []; say(''); }
-  else say('Draw something a bit bigger first.');
+  if (busy) return;
+  if (!strokes.some(s => s.length > 1)) return say('Draw something first.');
+  busy = true;
+  say('Making…');
+  requestAnimationFrame(() => setTimeout(() => {       // let "Making…" appear before the heavy work
+    busy = false;
+    if (addThing(strokes)) { strokes = []; inkDirty = true; say(''); }
+    else say('Draw something a bit bigger first.');
+  }));
 }
-function clearAll() { strokes = []; things.splice(0).forEach(removeThing); }
+function undo() {                                      // last stroke first; with no strokes left, the newest object
+  if (strokes.pop()) inkDirty = true;
+  else if (things.length) removeThing(things.pop());
+}
+function clearAll() { strokes = []; inkDirty = true; things.splice(0).forEach(removeThing); dropClip(); say(''); }
 function nextMaterial() {
   const names = Object.keys(MATERIALS);
   matName = names[(names.indexOf(matName) + 1) % names.length];
-  $('mat').textContent = 'Material: ' + matName;
+  $('mat').textContent = 'Look: ' + matName;
   for (const t of things) { t.mesh.material.dispose(); t.mesh.material = makeMaterial(t.hue); }
 }
 $('make').onclick = make;
+$('undo').onclick = undo;
+$('rec').onclick = toggleRecord;
 $('clear').onclick = clearAll;
 $('mat').onclick = nextMaterial;
 $('air').onclick = toggleAir;
 $('flip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera(); };
 addEventListener('keydown', e => {
-  if (e.key === ' ') make(); else if (e.key === 'c') clearAll(); else if (e.key === 'm') nextMaterial();
+  const run = { ' ': make, c: clearAll, m: nextMaterial, z: undo, r: toggleRecord }[e.key];
+  if (run) { e.preventDefault(); run(); }              // preventDefault: Space must not also press the focused button
 });
 
+// ---------- record a video of the whole picture: camera + objects + drawing ----------
+const recType = window.MediaRecorder && ['video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+let rec = null, film = null, clip = null;
+$('rec').hidden = !recType;
+function toggleRecord() {
+  const btn = $('rec');
+  if (!recType) return;
+  if (clip) return saveClip();
+  if (rec) return rec.stop();
+  film = document.createElement('canvas');             // kept in the page (1px, see CSS): some browsers only film attached canvases
+  film.id = 'film';
+  const k = Math.min(renderer.getPixelRatio(), 1280 / Math.max(W, H));
+  film.width = Math.round(W * k / 2) * 2; film.height = Math.round(H * k / 2) * 2;   // video encoders want even sizes
+  document.body.append(film);
+  filmFrame();
+  const chunks = [];
+  rec = new MediaRecorder(film.captureStream(30), { mimeType: recType, videoBitsPerSecond: 6e6 });
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.onstop = () => {
+    clip = new File(chunks, 'draw-it-real.' + (recType.includes('mp4') ? 'mp4' : 'webm'), { type: recType });
+    film.remove(); rec = film = null;
+    btn.classList.remove('rec'); btn.classList.add('on'); btn.textContent = 'Save video';
+    say('Video ready (' + (clip.size / 1e6).toFixed(1) + ' MB). Tap “Save video”.');
+  };
+  rec.start(1000);
+  btn.classList.add('rec'); btn.textContent = 'Stop';
+}
+function filmFrame() {
+  const g = film.getContext('2d'), fw = film.width, fh = film.height;
+  g.fillStyle = '#2a3445';
+  g.fillRect(0, 0, fw, fh);
+  if (video.readyState >= 2 && video.videoWidth) {     // same crop as CSS object-fit: cover, same mirror flip
+    const k = Math.max(fw / video.videoWidth, fh / video.videoHeight), vw = video.videoWidth * k, vh = video.videoHeight * k;
+    g.save();
+    if (mirrored) { g.translate(fw, 0); g.scale(-1, 1); }
+    g.drawImage(video, (fw - vw) / 2, (fh - vh) / 2, vw, vh);
+    g.restore();
+  }
+  g.drawImage(renderer.domElement, 0, 0, fw, fh);
+  g.drawImage(ink, 0, 0, fw, fh);
+}
+async function saveClip() {
+  try {
+    if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [clip] })) {
+      await navigator.share({ files: [clip] });        // phone: share sheet (Save Video, Instagram, …)
+    } else {                                           // computer: plain download
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(clip); a.download = clip.name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') say('Could not save the video (' + err.name + ').');
+    return;                                            // closed the share sheet: keep the video so they can try again
+  }
+  dropClip(); say('');
+}
+function dropClip() {
+  if (!clip) return;
+  clip = null;
+  $('rec').classList.remove('on'); $('rec').textContent = 'Record';
+}
+
 // ---------- main loop ----------
-let last = performance.now();
+let last = performance.now(), hadCursor = false;
 renderer.setAnimationLoop(now => {
   const dt = Math.min((now - last) / 1000, 0.05);
   last = now;
   const cursor = trackHand();
   for (const t of things) step(t, dt);
-  drawInk(cursor);
+  if (inkDirty || cursor || hadCursor) { drawInk(cursor); inkDirty = false; }
+  hadCursor = !!cursor;
   renderer.render(scene, camera);
+  if (film) filmFrame();                               // right after rendering, while the 3D picture is still readable
 });
 
 // ---------- self-check: open index.html?demo (no camera needed) ----------
-if (location.search.includes('demo')) {
+say('Draw anything with your finger, then tap “Make it real”.');
+if (demo) {
   const ring = (cx, cy, r) => Array.from({ length: 41 }, (_, i) => [cx + r * Math.cos(i * Math.PI / 20), cy + r * Math.sin(i * Math.PI / 20)]);
   const t0 = performance.now();
   const ball = inflate([ring(300, 300, 100)]);
