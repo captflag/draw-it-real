@@ -91,7 +91,7 @@ export function findWheels(strokes) {
 export function makeBody({ x, floor, w, h, vehicle = false, lane = 0, dir }) {
   return { x, px: x, floor, ground: floor, w, h, vehicle, lane, dir: dir ?? (vehicle ? 1 : Math.random() < 0.5 ? -1 : 1),
     jump: Math.sqrt(2 * GRAVITY * clamp(0.45 * h, 40, 170)), vx: 0, z: 0, vz: 0, slide: 0, s: 0, sv: 0, tilt: 0, spin: 0, spinV: 0, roll: 0,
-    rest: 0.7, age: 0, bump: 0, held: false, ledge: null };
+    rest: 0.7, age: 0, bump: 0, held: false, ledge: null, thrownAt: -Infinity };
 }
 
 /** Step off a real edge: keep the feet where they are, but measure height from the toy's own floor again. */
@@ -146,7 +146,8 @@ export function stepPhysics(t, dt, world, on = {}) {
     t.slide = (t.slide + GRAVITY * gx * 0.6 * dt) * Math.exp(-3 * dt);   // a tilted phone makes everything slide downhill
     if (Math.abs(gx) > 0.15) t.dir = Math.sign(gx);
     if (t.vehicle) {                                 // driving: it goes the way it faces, so a U-turn slows, swings round and pulls away
-      if (t.x <= half + 4) t.dir = 1; else if (t.x >= W - half - 4) t.dir = -1;
+      // at a wall it turns back, unless the phone is tilted that way: then it parks against the downhill wall
+      if (Math.abs(gx) <= 0.15) { if (t.x <= half + 4) t.dir = 1; else if (t.x >= W - half - 4) t.dir = -1; }
       t.vx = DRIVE * Math.cos(t.spin);
       t.x = clamp(t.x + (t.vx + t.slide) * dt, half, W - half);
       if (Math.random() < dt * 3) t.sv -= 1 + Math.random() * 1.6;   // bumps in the road
@@ -275,7 +276,8 @@ export function trackLedges(known, seen, tolerance = 16) {
 
 // ---------- a toy as a short piece of text: for the shelf on this device, and for share links ----------
 
-const MAX_STROKES = 24, MAX_POINTS = 80;
+export const MAX_STROKES = 48;                        // 48 strokes of 80 points still fit decodeToy's size limit
+const MAX_POINTS = 80;
 
 /** strokes: arrays of [x, y] with .col (a colour from COLOURS). Returns URL-safe text. */
 export function encodeToy({ look, strokes }) {
@@ -302,7 +304,7 @@ export function decodeToy(text) {
   catch { return null; }
   if (bytes.length < 11 || bytes.length > 8192 || bytes[0] !== 1 || bytes[1] >= LOOK_NAMES.length) return null;
   const count = bytes[2], w = bytes[3] << 8 | bytes[4], h = bytes[5] << 8 | bytes[6];
-  if (count < 1 || count > MAX_STROKES || w < 1 || h < 1 || w > 4000 || h > 4000) return null;
+  if (count < 1 || count > MAX_STROKES || w < 1 || h < 1) return null;   // w and h are two bytes each, so at most 65535
   const strokes = [];
   let i = 7;
   for (let s = 0; s < count; s++) {

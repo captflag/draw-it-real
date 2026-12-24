@@ -186,3 +186,23 @@ test('prompts: offered in order, skipping what the device cannot do', () => {
   assert.ok(PROMPTS.find(p => p.id === 'wheels').done({ type: 'made', wheels: 2 }));
   assert.ok(!PROMPTS.find(p => p.id === 'bump').done({ type: 'bump', speed: 100 }));
 });
+
+// ---- regressions from the bug review ----
+
+test('physics: a vehicle tilted into a wall parks there, it does not shimmy', () => {
+  const t = makeBody({ x: 600, floor: 500, w: 200, h: 100, vehicle: true }), w = world({ gx: 0.3 });
+  let flips = 0, dir = t.dir;
+  for (let i = 0; i < 30 * 120; i++) { stepPhysics(t, 1 / 120, w); if (t.dir !== dir) { flips++; dir = t.dir; } }
+  assert.ok(flips <= 1, `changed direction ${flips} times`);
+  assert.equal(t.x, 700, 'resting against the downhill wall');
+  assert.ok(Math.abs(Math.cos(t.spin) - 1) < 0.05, 'facing downhill');
+});
+
+test('toy text: thirty strokes and a very wide drawing both survive', () => {
+  const many = Array.from({ length: 30 }, (_, i) => pen([[i * 10, 0], [i * 10 + 5, 50], [i * 10, 100]], COLOURS[i % 8]));
+  const toy = decodeToy(encodeToy({ look: 'Clay', strokes: many }));
+  assert.equal(toy.strokes.length, 30);
+  assert.equal(toy.strokes[29].c, COLOURS[29 % 8]);
+  const wide = decodeToy(encodeToy({ look: 'Clay', strokes: [pen([[0, 0], [5000, 20], [0, 40]], COLOURS[0])] }));
+  assert.ok(wide && Math.abs(wide.w - 5000) <= 1, 'a drawing wider than 4000 px can still be read back');
+});

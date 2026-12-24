@@ -87,6 +87,9 @@ export function fitBackdrop() {
 }
 video.addEventListener('resize', fitBackdrop);        // camera changed size (phone rotated, camera switched)
 export const render = () => renderer.render(scene, camera);
+// the graphics chip can be taken away (phone under memory pressure) and handed back: re-bake the lighting when it returns
+renderer.domElement.addEventListener('webglcontextlost', e => e.preventDefault());
+renderer.domElement.addEventListener('webglcontextrestored', () => { envAge = Infinity; });
 
 // ---------- looks ----------
 const WHITE = new THREE.Color(1, 1, 1);

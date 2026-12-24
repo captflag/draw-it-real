@@ -6,10 +6,10 @@
 //                                ?fakecam  feeds a moving test pattern (with a table edge) in place of a real camera
 //                                ?sw       turns on the offline cache on localhost too
 import { TAU, clamp, COLOURS, COLOUR_NAMES, LOOK_NAMES, stepPhysics, collide, leaveLedge, trackLedges, findWheels,
-  encodeToy, decodeToy, nextPrompt } from './core.js';
+  encodeToy, decodeToy, nextPrompt, MAX_STROKES } from './core.js';
 import { view, renderer, resize as resizeScene, tickEnv, render, things, addThing, removeThing, pose, thingAt, inflate } from './scene.js';
 import { sound, sfx, unlockAudio, startCamera, cameraNeedsRestart, loadHands, handsReady, readHand, tilt, startTilt,
-  lookForLedges, takePhoto, canRecord, startRecording, deliver, shareLink } from './media.js';
+  lookForLedges, takePhoto, canRecord, startRecording, deliver, shareLink, cameraEvents } from './media.js';
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -45,7 +45,10 @@ const world = { W: 0, H: 0, gx: 0, gy: 1, ledges: [] };
 const sparks = [], flashes = [];                      // birth bursts, and the glow where a toy lands on a real edge
 const hooks = {
   thud: sfx.thud,
-  bump(speed) { if (speed > 500) sfx.thud(speed); emit({ type: 'bump', speed }); },
+  bump(speed, a, b) {
+    if (speed > 500) sfx.thud(speed);
+    if ([a, b].some(t => t.held || t.age - t.thrownAt < 3)) emit({ type: 'bump', speed });   // two toys hopping into each other is not a throw
+  },
   ledge(t, L) { flashes.push({ y: L.y, x0: L.x0, x1: L.x1, age: 0 }); sfx.boop(); emit({ type: 'ledge' }); },
 };
 function burst(x, y, size, c) {
@@ -71,11 +74,15 @@ let look = LOOK_NAMES.includes(store.get('look')) ? store.get('look') : 'Plastic
 let colour = COLOURS.includes(store.get('colour')) ? store.get('colour') : 'surprise';   // the ink colour for new strokes
 const pen = (points, c) => Object.assign(points, { c });
 const fingers = new Map();                           // pointer id -> { s: stroke } or { t: thing, ... }
+ink.addEventListener('contextmenu', e => e.preventDefault());   // a right-click menu would swallow the release and leave the pointer "down"
 ink.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
   closePanels();
+  unlockAudio();                                     // phones suspend sound after a call or a lock; any touch wakes it
   try { ink.setPointerCapture(e.pointerId); } catch { /* keeps working without capture */ }
   const x = e.clientX, y = e.clientY, t = thingAt(x, y);
   if (t) {
+    if (t.held) return;                              // another finger already has this toy
     leaveLedge(t);
     t.held = true; t.vx = t.vz = 0;
     fingers.set(e.pointerId, { t, dx: t.x - x, dy: t.ground - t.z - y, x0: x, y0: y, x, y, time: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, moved: false });
@@ -91,7 +98,10 @@ ink.addEventListener('pointermove', e => {
   if (!f) return;
   if (f.s) {
     const all = e.getCoalescedEvents?.();            // every sample the screen saw, not just one per frame
-    for (const c of all?.length ? all : [e]) f.s.push([c.clientX, c.clientY]);
+    for (const c of all?.length ? all : [e]) {       // points closer than 1.5 px add nothing and would pile up without limit
+      const p = f.s[f.s.length - 1];
+      if (Math.hypot(c.clientX - p[0], c.clientY - p[1]) >= 1.5) f.s.push([c.clientX, c.clientY]);
+    }
     inkDirty = true;
     refreshButtons();
     return;
@@ -112,7 +122,8 @@ for (const type of ['pointerup', 'pointercancel']) ink.addEventListener(type, e 
   if (!f) return;
   fingers.delete(e.pointerId);
   if (f.s) {
-    if (f.s.length < 2) strokes.splice(strokes.indexOf(f.s), 1);
+    const i = strokes.indexOf(f.s);                  // may already be gone (undone, cleared, or made into a toy)
+    if (i >= 0 && f.s.length < 2) strokes.splice(i, 1);
     refreshButtons();
     return;
   }
@@ -126,6 +137,7 @@ for (const type of ['pointerup', 'pointercancel']) ink.addEventListener(type, e 
     t.vx = clamp(f.vx, -2600, 2600);
     t.vz = clamp(-f.vy, -2600, 2600);
     t.spinV += t.vx * 0.006;
+    t.thrownAt = t.age;
     if (t.z <= 0) t.vz = Math.max(0, t.vz);
   }
 });
@@ -195,14 +207,19 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ---------- optional: draw in the air by pinching ----------
-let airOn = false, pinching = false, tip = null;
+let airOn = false, pinching = false, tip = null, airStroke = null;
+function endAirStroke() {                              // a pinch too short to draw anything leaves nothing behind
+  const i = strokes.indexOf(airStroke);
+  if (i >= 0 && airStroke.length < 2) { strokes.splice(i, 1); refreshButtons(); }
+  airStroke = null;
+}
 function setAir(on) { airOn = on; $('air').setAttribute('aria-pressed', on); }
 async function toggleAir() {
   setAir(!airOn);
   if (!airOn) return say('');
   if (handsReady()) return say('Pinch thumb and finger in front of the camera to draw.');
   say('Loading hand tracking…', 0);
-  try { await loadHands(); say('Pinch thumb and finger in front of the camera to draw.'); }
+  try { await loadHands(); if (airOn) say('Pinch thumb and finger in front of the camera to draw.'); }
   catch { setAir(false); say('Hand tracking could not load. Check the connection and try again.'); }
 }
 function trackHand() {
@@ -210,24 +227,25 @@ function trackHand() {
   let hand;
   try { hand = readHand(); }
   catch { setAir(false); say('Hand tracking stopped. Tap the hand button to try again.'); return null; }
-  if (!hand) { pinching = false; tip = null; return null; }
+  if (!hand) { endAirStroke(); pinching = false; tip = null; return null; }
   const was = pinching;
   pinching = hand.gap < (pinching ? 0.45 : 0.3);      // two thresholds stop flicker
   tip = tip ? [tip[0] * 0.5 + hand.tip[0] * 0.5, tip[1] * 0.5 + hand.tip[1] * 0.5] : hand.tip;  // smooth jitter
-  if (pinching) {
-    if (!was) strokes.push(pen([], colour));
-    strokes[strokes.length - 1].push(tip);
+  if (pinching) {                                     // the stroke may have been made into a toy, undone or cleared mid-pinch: start a new one
+    if (!was || !strokes.includes(airStroke)) strokes.push(airStroke = pen([], colour));
+    airStroke.push(tip);
     refreshButtons();
-  }
+  } else if (was) endAirStroke();
   return { x: tip[0], y: tip[1], pinch: pinching };
 }
 
 // ---------- making, undoing, clearing ----------
-let busy = false, taughtGrab = false;
+let busy = false, taughtGrab = false, wipes = 0;
 function refreshButtons() {
   const drawn = strokes.some(s => s.length > 1);
   $('make').disabled = busy || !drawn;
-  $('undo').disabled = $('clear').disabled = !strokes.length && !things.length;
+  $('undo').disabled = !strokes.length && !things.length;
+  $('clear').disabled = $('undo').disabled && !busy;   // while a toy is building, Clear cancels it
 }
 async function make() {
   if (busy || !strokes.some(s => s.length > 1)) return;
@@ -235,8 +253,10 @@ async function make() {
   const mine = strokes;                                // keep drawing while it builds: new strokes go to the next toy
   strokes = []; inkDirty = true;
   refreshButtons();
+  const wipesBefore = wipes;
   const t = await addThing(mine, look);
   busy = false;
+  if (wipes !== wipesBefore) { if (t) removeThing(t); return refreshButtons(); }   // cleared while it was building: stay cleared
   if (!t) { strokes = mine.concat(strokes); inkDirty = true; say('Draw something a bit bigger.'); return refreshButtons(); }
   welcome(t);
   keep(t);
@@ -249,6 +269,7 @@ function undo() {                                      // last stroke first; wit
   refreshButtons();
 }
 function clearAll() {
+  wipes++;
   strokes = []; inkDirty = true;
   [...things].forEach(removeThing);
   refreshButtons();
@@ -318,9 +339,11 @@ showStyle();
 // ---------- the shelf: every toy you make is kept on this device, as a short piece of text ----------
 const SHELF_SIZE = 24;
 let shelf = store.list('shelf').filter(decodeToy), chosen = null;
+const readShelf = () => store.list('shelf').filter(decodeToy);
 function keep(t) {
+  if (t.strokes.length > MAX_STROKES) say('This toy has more strokes than can be saved. The shelf keeps the first ' + MAX_STROKES + '.', 6000);
   const text = encodeToy({ look: t.lookName, strokes: t.strokes });
-  shelf = [text, ...shelf.filter(s => s !== text)].slice(0, SHELF_SIZE);
+  shelf = [text, ...readShelf().filter(s => s !== text)].slice(0, SHELF_SIZE);   // read again: another tab may have added toys
   store.set('shelf', JSON.stringify(shelf));
 }
 function thumbnail(toy) {
@@ -339,6 +362,7 @@ function thumbnail(toy) {
   return c;
 }
 function showShelf() {
+  shelf = readShelf();
   $('shelfList').replaceChildren(...shelf.map((text, i) => {
     const b = document.createElement('button');
     b.className = 'toycard'; b.append(thumbnail(decodeToy(text)));
@@ -374,7 +398,7 @@ $('share').onclick = async () => {
 };
 $('forget').onclick = () => {
   if (!chosen) return;
-  shelf = shelf.filter(s => s !== chosen); chosen = null;
+  shelf = readShelf().filter(s => s !== chosen); chosen = null;
   store.set('shelf', JSON.stringify(shelf));
   showShelf();
 };
@@ -405,14 +429,14 @@ $('promptText').onclick = () => { if (prompt) skipped.push(prompt.id); showPromp
 $('promptOff').onclick = () => { promptsOn = false; store.set('prompts', 'off'); showPrompt(); };
 
 addEventListener('keydown', e => {
-  if ($('start').hidden === false) return;
+  if ($('start').hidden === false || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;   // Ctrl+R must still reload, a held key must not repeat
   const run = { ' ': make, c: clearAll, z: undo, r: toggleRecord, p: photo }[e.key];
   if (run) { e.preventDefault(); run(); }              // preventDefault: Space must not also press the focused button
 });
 
 // ---------- photo and video ----------
 const MAX_SECONDS = 60;
-let recorder = null, clip = null;
+let recorder = null, clip = null, stopping = false;
 $('rec').hidden = !canRecord;
 function photo() {
   if (clip) return;
@@ -423,17 +447,19 @@ function photo() {
   deliver(file).then(result => { if (result !== 'ok' && result !== 'cancel') say('The photo could not be saved (' + result + ').'); });
 }
 async function toggleRecord() {
-  if (!canRecord || clip) return;
+  if (!canRecord || clip || stopping) return;        // stopping: a second tap while the video is being finished must not start another
   if (!recorder) {
     closePanels();
-    recorder = startRecording(ink);
+    try { recorder = startRecording(ink); }
+    catch { return say('This browser could not start recording.'); }
     $('rec').setAttribute('aria-pressed', 'true'); $('rec').setAttribute('aria-label', 'Stop recording');
     $('rectime').textContent = '0:00'; $('rectime').hidden = false;
     return;
   }
   const finishing = recorder;
-  recorder = null;
+  recorder = null; stopping = true;
   clip = await finishing.stop();
+  stopping = false;
   $('rec').setAttribute('aria-pressed', 'false'); $('rec').setAttribute('aria-label', 'Record video');
   $('rectime').hidden = true;
   $('clipinfo').textContent = 'Video ready, ' + (clip.size / 1e6).toFixed(1) + ' MB';
@@ -452,28 +478,32 @@ $('save').onclick = async () => {
 // ---------- main loop ----------
 let last = performance.now(), hadCursor = false, slow = 0, slid = 0;
 renderer.setAnimationLoop(now => {
-  const raw = (now - last) / 1000, dt = Math.min(raw, 0.05);
-  last = now;
-  if (raw < 0.25) {                                    // struggling phone: trade sharpness for smoothness
-    slow = raw > 0.045 ? slow + raw : Math.max(0, slow - raw * 2);
-    if (slow > 2.5 && view.quality > 1) { view.quality = Math.max(1, view.quality - 0.5); slow = 0; resize(); }
-  }
-  world.W = view.W; world.H = view.H; world.gx = tilt.gx; world.gy = tilt.gy;
-  watchEdges(dt);
-  const cursor = trackHand();
-  for (const t of things) stepPhysics(t, dt, world, hooks);
-  collide(things, hooks);
-  for (const t of things) pose(t);
-  if (Math.abs(world.gx) > 0.25 && things.some(t => Math.abs(t.slide) > 60)) { if ((slid += dt) > 0.6) emit({ type: 'slide' }); } else slid = 0;
-  tickEnv(dt);
-  if (inkDirty || cursor || hadCursor || sparks.length || flashes.length) { drawInk(cursor, dt); inkDirty = false; }
-  hadCursor = !!cursor;
-  render();
-  if (recorder) {                                      // right after rendering, while the 3D picture is still readable
-    recorder.frame();
-    const s = recorder.seconds();
-    $('rectime').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-    if (s >= MAX_SECONDS) toggleRecord();
+  try {
+    const raw = (now - last) / 1000, dt = Math.min(raw, 0.05);
+    last = now;
+    if (raw < 0.25) {                                    // struggling phone: trade sharpness for smoothness
+      slow = raw > 0.045 ? slow + raw : Math.max(0, slow - raw * 2);
+      if (slow > 2.5 && view.quality > 1) { view.quality = Math.max(1, view.quality - 0.5); slow = 0; resize(); }
+    }
+    world.W = view.W; world.H = view.H; world.gx = tilt.gx; world.gy = tilt.gy;
+    watchEdges(dt);
+    const cursor = trackHand();
+    for (const t of things) stepPhysics(t, dt, world, hooks);
+    collide(things, hooks);
+    for (const t of things) pose(t);
+    if (Math.abs(world.gx) > 0.25 && things.some(t => Math.abs(t.slide) > 60)) { if ((slid += dt) > 0.6) emit({ type: 'slide' }); } else slid = 0;
+    tickEnv(dt);
+    if (inkDirty || cursor || hadCursor || sparks.length || flashes.length) { drawInk(cursor, dt); inkDirty = false; }
+    hadCursor = !!cursor;
+    render();
+    if (recorder) {                                      // right after rendering, while the 3D picture is still readable
+      recorder.frame();
+      const s = recorder.seconds();
+      $('rectime').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      if (s >= MAX_SECONDS) toggleRecord();
+    }
+  } catch (err) {                                      // the 3D library stops calling us after an uncaught error: one bad frame must not freeze the app
+    console.error(err);
   }
 });
 
@@ -526,6 +556,14 @@ $('go').onclick = async () => {
   if (await openCamera() && !gift) say('Draw a shape with your finger.', 6000);
 };
 $('nocam').onclick = () => { begin(); if (!gift) say('Draw a shape with your finger.', 6000); };
+
+addEventListener('hashchange', () => { if (location.hash.startsWith('#toy=')) location.reload(); });   // a second toy link opened in this tab
+let lastRescue = 0;
+cameraEvents.lost = () => {                            // the system took the camera away while we were showing it: try once to get it back
+  if (document.hidden || performance.now() - lastRescue < 10000) return;
+  lastRescue = performance.now();
+  openCamera();
+};
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || params.has('sw'))) navigator.serviceWorker.register('sw.js').catch(() => {});
 

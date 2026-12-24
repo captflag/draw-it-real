@@ -49,19 +49,34 @@ function testPattern() {                               // ?fakecam: a moving pic
   }, 33);
   return c.captureStream(30);
 }
-/** Start (or switch) the camera. Resolves to { ok, cameras } or { ok: false, reason } with a reason app.js can explain. */
-export async function startCamera(facing, fake) {
+let starting = Promise.resolve();
+/** Called when the camera stops by itself while the page is showing (the system took it away). */
+export const cameraEvents = { lost: null };
+/**
+ * Start (or switch) the camera. Resolves to { ok, cameras } or { ok: false, reason } with a reason app.js can explain.
+ * Starts are queued: two at once (a double tap on Flip) would otherwise leave both cameras running.
+ */
+export function startCamera(facing, fake) {
+  return starting = starting.then(() => openCamera(facing, fake));
+}
+async function openCamera(facing, fake) {
   stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  let fresh = null;
   try {
     if (!fake && !navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error(), { name: isSecureContext ? 'Unsupported' : 'Insecure' });
-    stream = fake ? testPattern() : await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
-    video.srcObject = stream;
+    fresh = fake ? testPattern() : await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    video.srcObject = fresh;
     await video.play();
-    view.mirrored = !fake && stream.getVideoTracks()[0].getSettings().facingMode !== 'environment';  // selfie cams and laptop webcams act like a mirror
+    const track = fresh.getVideoTracks()[0];
+    view.mirrored = !fake && track.getSettings().facingMode !== 'environment';  // selfie cams and laptop webcams act like a mirror
+    track.addEventListener('ended', () => { if (stream === fresh) { stream = null; showCamera(false); cameraEvents.lost?.(); } });
+    stream = fresh;
     showCamera(true);
     const cameras = fake ? 1 : (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput').length;
     return { ok: true, cameras };
   } catch (err) {
+    fresh?.getTracks().forEach(t => t.stop());           // never leave a camera running that nothing shows
     stream = null;
     showCamera(false);
     return { ok: false, reason: err.name };
@@ -80,16 +95,19 @@ function toScreen(u, v) {
 }
 
 // ---------- hand tracking, for drawing in the air (needs to be online the first time) ----------
-let hands = null;
+let hands = null, loadingHands = null;
 export const handsReady = () => !!hands;
-export async function loadHands() {
-  const mp = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
-  const files = await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-  const open = delegate => mp.HandLandmarker.createFromOptions(files, {
-    baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
-    runningMode: 'VIDEO', numHands: 1,
-  });
-  hands = await open('GPU').catch(() => open('CPU'));   // some phones cannot run it on the graphics chip
+/** Loads once, however many times it is asked for. */
+export function loadHands() {
+  return loadingHands ??= (async () => {
+    const mp = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const files = await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const open = delegate => mp.HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
+      runningMode: 'VIDEO', numHands: 1,
+    });
+    hands = await open('GPU').catch(() => open('CPU'));   // some phones cannot run it on the graphics chip
+  })().catch(err => { loadingHands = null; throw err; }); // a failed load can be tried again
 }
 /** Where the index fingertip is on screen and how pinched the hand is (thumb-to-index gap relative to hand size). Null if no hand. Throws if tracking breaks. */
 export function readHand() {
@@ -163,6 +181,7 @@ export function startRecording(ink) {
   const k = Math.min(renderer.getPixelRatio(), 1280 / Math.max(view.W, view.H));
   film.width = Math.round(view.W * k / 2) * 2; film.height = Math.round(view.H * k / 2) * 2;   // video encoders want even sizes
   document.body.append(film);
+  render();                                             // the 3D picture is only readable right after a render: without this the video opens on a black frame
   snapshot(film, ink);
   const options = { mimeType: recType, videoBitsPerSecond: 8e6 }, picture = film.captureStream(30), began = performance.now();
   let rec = null, tap = null;
@@ -173,7 +192,14 @@ export function startRecording(ink) {
       rec = new MediaRecorder(new MediaStream([...picture.getVideoTracks(), ...tap.stream.getAudioTracks()]), options);
     }
   } catch { rec = null; }
-  if (!rec) { if (tap) { master.disconnect(tap); tap = null; } rec = new MediaRecorder(picture, options); }   // picture only
+  try {
+    if (!rec) { if (tap) { master.disconnect(tap); tap = null; } rec = new MediaRecorder(picture, options); }   // picture only
+    rec.start(1000);
+  } catch (err) {                                       // this browser cannot record after all: leave nothing behind
+    if (tap) master.disconnect(tap);
+    film.remove();
+    throw err;
+  }
   const chunks = [];
   rec.ondataavailable = e => e.data.size && chunks.push(e.data);
   const done = new Promise(resolve => {
@@ -183,7 +209,6 @@ export function startRecording(ink) {
       resolve(new File(chunks, 'draw-it-real.' + (recType.includes('mp4') ? 'mp4' : 'webm'), { type: recType }));
     };
   });
-  rec.start(1000);
   return {
     tracks: rec.stream.getTracks().map(t => t.kind).join('+'),
     frame: () => snapshot(film, ink),
