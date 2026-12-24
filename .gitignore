@@ -2,8 +2,11 @@
 !.gitignore
 !index.html
 !app.js
+!sw.js
 !manifest.webmanifest
 !icon-180.png
 !icon-512.png
 !og.png
 !README.md
+!vendor/
+!vendor/**
