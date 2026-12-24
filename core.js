@@ -148,8 +148,9 @@ export function stepPhysics(t, dt, world, on = {}) {
     if (t.vehicle) {                                 // driving: it goes the way it faces, so a U-turn slows, swings round and pulls away
       // at a wall it turns back, unless the phone is tilted that way: then it parks against the downhill wall
       if (Math.abs(gx) <= 0.15) { if (t.x <= half + 4) t.dir = 1; else if (t.x >= W - half - 4) t.dir = -1; }
-      t.vx = DRIVE * Math.cos(t.spin);
-      t.x = clamp(t.x + (t.vx + t.slide) * dt, half, W - half);
+      const from = t.x;
+      t.x = clamp(t.x + (DRIVE * Math.cos(t.spin) + t.slide) * dt, half, W - half);
+      t.vx = dt > 0 ? (t.x - from) / dt : 0;         // its real speed: against a wall that is zero, so it does not shove other toys
       if (Math.random() < dt * 3) t.sv -= 1 + Math.random() * 1.6;   // bumps in the road
     } else {
       t.x = clamp(t.x + t.slide * dt, half, W - half);
@@ -279,6 +280,27 @@ export function trackLedges(known, seen, tolerance = 16) {
 export const MAX_STROKES = 48;                        // 48 strokes of 80 points still fit decodeToy's size limit
 const MAX_POINTS = 80;
 
+/**
+ * Fewer points, same shape (Ramer-Douglas-Peucker): drops points that sit within `eps` of the line between
+ * their neighbours. A hand-drawn circle of 200 points comes out as a couple of dozen.
+ */
+export function simplify(pts, eps) {
+  const keep = new Uint8Array(pts.length), stack = [[0, pts.length - 1]];
+  keep[0] = keep[pts.length - 1] = 1;
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const ax = pts[a][0], ay = pts[a][1], dx = pts[b][0] - ax, dy = pts[b][1] - ay, len = Math.hypot(dx, dy);
+    let far = -1, most = eps;
+    for (let i = a + 1; i < b; i++) {                // a closed loop starts and ends on one spot: measure from that spot
+      const d = len < 1e-9 ? Math.hypot(pts[i][0] - ax, pts[i][1] - ay) : Math.abs((pts[i][0] - ax) * dy - (pts[i][1] - ay) * dx) / len;
+      if (d > most) { most = d; far = i; }
+    }
+    if (far >= 0) { keep[far] = 1; stack.push([a, far], [far, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+const thin = (pts, n) => Array.from({ length: n }, (_, i) => pts[Math.round(i * (pts.length - 1) / (n - 1))]);   // evenly, ends kept
+
 /** strokes: arrays of [x, y] with .col (a colour from COLOURS). Returns URL-safe text. */
 export function encodeToy({ look, strokes }) {
   strokes = strokes.filter(s => s.length > 1).slice(0, MAX_STROKES);
@@ -287,12 +309,12 @@ export function encodeToy({ look, strokes }) {
   const w = Math.max(1, Math.max(...pts.map(p => p[0])) - x0), h = Math.max(1, Math.max(...pts.map(p => p[1])) - y0);
   const bytes = [1, Math.max(0, LOOK_NAMES.indexOf(look)), strokes.length, Math.min(65535, Math.round(w)) >> 8, Math.round(w) & 255, Math.min(65535, Math.round(h)) >> 8, Math.round(h) & 255];
   for (const s of strokes) {
-    const n = Math.min(s.length, MAX_POINTS);
-    bytes.push(Math.max(0, COLOURS.indexOf(s.col)), n);
-    for (let i = 0; i < n; i++) {                    // long strokes are thinned evenly; first and last points are kept
-      const p = s[Math.round(i * (s.length - 1) / (n - 1))];
-      bytes.push(Math.round((p[0] - x0) / w * 255), Math.round((p[1] - y0) / h * 255));
-    }
+    const q = s.map(p => [Math.round((p[0] - x0) / w * 255), Math.round((p[1] - y0) / h * 255)]);   // 0..255 inside the drawing
+    let pts = simplify(q, 0.6);
+    if (pts.length < 12 && q.length >= 12) pts = thin(q, 12);   // keep small circles round enough to still count as wheels
+    if (pts.length > MAX_POINTS) pts = thin(pts, MAX_POINTS);
+    bytes.push(Math.max(0, COLOURS.indexOf(s.col)), pts.length);
+    for (const p of pts) bytes.push(p[0], p[1]);
   }
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }

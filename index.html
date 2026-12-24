@@ -116,13 +116,14 @@
   /* start screen: the live 3D scene plays behind this */
   #start { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: 18px;
     padding: 28px 26px calc(var(--safe-b) + 14px); background: linear-gradient(rgb(var(--ink) / 0) 34%, rgb(var(--ink) / .9) 78%); }
-  #start h1 { margin: 0; font: 400 clamp(64px, 19vw, 132px)/.86 var(--puffy); letter-spacing: -.005em;
+  #start h1 { margin: 0; font: 400 clamp(44px, min(19vw, 21vh), 132px)/.86 var(--puffy); letter-spacing: -.005em;
     text-shadow: 0 3px 0 rgb(0 0 0 / .18), 0 14px 30px rgb(0 0 0 / .35); }
   #start p { margin: 0; max-width: 31ch; font-size: 18px; line-height: 1.45; }
   #start .row { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
   #nocam { text-decoration: underline; text-underline-offset: 4px; min-height: 44px; }
   #start small { opacity: .72; font-size: 13px; max-width: 40ch; }
   @media (min-width: 760px) { #start { padding-left: 8vw; padding-bottom: 8vh; } }
+  @media (max-height: 480px) { #start { gap: 10px; padding-top: 12px; } #start p { font-size: 15px; max-width: 46ch; } #start small { display: none; } }   /* a phone held sideways */
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 <script type="importmap">

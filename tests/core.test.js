@@ -1,7 +1,7 @@
 // Run with: npm test   (or: node --test)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { poisson, weld, smooth, findWheels, makeBody, stepPhysics, leaveLedge, collide, tiltToGravity,
+import { simplify, poisson, weld, smooth, findWheels, makeBody, stepPhysics, leaveLedge, collide, tiltToGravity,
   findLedges, trackLedges, encodeToy, decodeToy, nextPrompt, PROMPTS, COLOURS, GRAVITY } from '../core.js';
 
 const pen = (pts, col) => Object.assign(pts, { col, c: col });
@@ -86,7 +86,8 @@ test('physics: a falling toy lands on a real edge, follows it, and falls off its
   const t = makeBody({ x: 400, floor: 550, w: 60, h: 60 });
   let landed = 0;
   t.z = 400; t.rest = 99;
-  run(t, 2, world({ ledges: [L] }), { ledge: () => landed++ });
+  for (let i = 0; i < 240 && !t.ledge; i++) stepPhysics(t, 1 / 120, world({ ledges: [L] }), { ledge: () => landed++ });
+  t.rest = 99; t.vz = 0; t.z = 0;                        // landing picks a random rest before the next hop: hold it still for the checks below
   assert.equal(landed, 1);
   assert.equal(t.ledge, L);
   assert.equal(t.ground, 300);
@@ -161,16 +162,27 @@ test('toy text: survives a round trip, and rejects anything that is not a toy', 
   const strokes = [pen(Array.from({ length: 200 }, (_, i) => [50 + i, 80 + 40 * Math.sin(i / 20)]), COLOURS[3]), ring(120, 300, 60, COLOURS[7])];
   const text = encodeToy({ look: 'Glass', strokes });
   assert.match(text, /^[A-Za-z0-9_-]+$/);
-  assert.ok(text.length < 400);
+  assert.ok(text.length < 260, `text is ${text.length} characters`);
   const toy = decodeToy(text);
   assert.equal(toy.look, 'Glass');
   assert.equal(toy.strokes.length, 2);
   assert.equal(toy.strokes[0].c, COLOURS[3]);
   assert.equal(toy.strokes[1].c, COLOURS[7]);
-  assert.equal(toy.strokes[0].length, 80, 'long strokes are thinned');
+  assert.ok(toy.strokes[0].length < 60 && toy.strokes[1].length >= 12, 'strokes are thinned, circles stay round');
   assert.ok(Math.abs(toy.w - 199) <= 1 && Math.abs(toy.h - 320) <= 1);
-  const first = toy.strokes[0][0], last = toy.strokes[0][79];
+  const first = toy.strokes[0][0], last = toy.strokes[0].at(-1);
   assert.ok(Math.abs(first[0]) < 1.5 && Math.abs(last[0] - 199) < 1.5, 'ends are kept');
+  const toLine = (p, a, b) => {                          // distance from a point to a line segment
+    const dx = b[0] - a[0], dy = b[1] - a[1], u = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(p[0] - a[0] - u * dx, p[1] - a[1] - u * dy);
+  };
+  strokes.forEach((drawn, k) => {
+    const kept = toy.strokes[k];
+    for (const p of drawn) {                             // every drawn point lies within about 2 px of the saved outline
+      const q = [p[0] - 50, p[1] - 40];
+      assert.ok(Math.min(...kept.slice(1).map((b, i) => toLine(q, kept[i], b))) < 2.2, `stroke ${k} drifted`);
+    }
+  });
   assert.equal(encodeToy({ look: toy.look, strokes: toy.strokes.map(s => pen(s, s.c)) }), text, 'stable when saved again');
   for (const bad of ['', 'hello', '!!!', text.slice(0, -6), text + 'AAAA', 'AQ', null, undefined, 'A'.repeat(20000)])
     assert.equal(decodeToy(bad), null, `should reject ${String(bad).slice(0, 12)}`);
@@ -205,4 +217,29 @@ test('toy text: thirty strokes and a very wide drawing both survive', () => {
   assert.equal(toy.strokes[29].c, COLOURS[29 % 8]);
   const wide = decodeToy(encodeToy({ look: 'Clay', strokes: [pen([[0, 0], [5000, 20], [0, 40]], COLOURS[0])] }));
   assert.ok(wide && Math.abs(wide.w - 5000) <= 1, 'a drawing wider than 4000 px can still be read back');
+});
+
+test('simplify: straight runs collapse, corners and closed loops survive', () => {
+  const line = Array.from({ length: 50 }, (_, i) => [i, 0]);
+  assert.deepEqual(simplify(line, 0.5), [[0, 0], [49, 0]]);
+  const corner = [...line, ...Array.from({ length: 50 }, (_, i) => [49, i + 1])];
+  assert.deepEqual(simplify(corner, 0.5), [[0, 0], [49, 0], [49, 50]]);
+  const loop = ring(100, 100, 80, COLOURS[0], 200);
+  const fewer = simplify(loop, 0.6);
+  assert.ok(fewer.length > 12 && fewer.length < 60, `${fewer.length} points`);
+  assert.deepEqual(fewer[0], loop[0]);
+  assert.deepEqual(fewer.at(-1), loop.at(-1));
+  assert.deepEqual(simplify([[1, 1], [2, 2]], 5), [[1, 1], [2, 2]], 'two points are left alone');
+});
+
+test('a saved car is still a car: wheels survive being thinned', () => {
+  const car = [box(100, 100, 400, 200), ring(170, 220, 30, COLOURS[7], 120), ring(330, 220, 30, COLOURS[7], 120)];
+  const back = decodeToy(encodeToy({ look: 'Plastic', strokes: car }));
+  assert.equal(findWheels(back.strokes)?.length, 2);
+});
+
+test('physics: a vehicle held against a wall by tilt reports no speed', () => {
+  const t = makeBody({ x: 600, floor: 500, w: 200, h: 100, vehicle: true });
+  run(t, 5, world({ gx: 0.3 }));
+  assert.equal(t.vx, 0);
 });

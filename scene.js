@@ -68,7 +68,8 @@ export function showCamera(on) {
 const FOV = 30;
 export const camera = new THREE.PerspectiveCamera(FOV, 1, 10, 10000);
 export function resize() {
-  view.W = innerWidth; view.H = innerHeight;
+  const box = renderer.domElement.getBoundingClientRect();   // the canvas as it is really laid out: finger positions are measured against this
+  view.W = Math.round(box.width) || innerWidth; view.H = Math.round(box.height) || innerHeight;
   renderer.setPixelRatio(view.quality);
   renderer.setSize(view.W, view.H, false);
   camera.aspect = view.W / view.H;

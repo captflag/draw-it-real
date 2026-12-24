@@ -155,9 +155,13 @@ export function lookForLedges() {
 
 // ---------- photo and video of the picture: camera + toys + drawing, without the buttons ----------
 function snapshot(canvas, ink) {                        // the 3D picture is only readable right after it is drawn
-  const g = canvas.getContext('2d');
-  g.drawImage(renderer.domElement, 0, 0, canvas.width, canvas.height);
-  g.drawImage(ink, 0, 0, canvas.width, canvas.height);
+  const g = canvas.getContext('2d'), src = renderer.domElement;
+  // fit, never stretch: a video keeps the shape it started with, so after the phone is rotated the picture gets bars
+  const k = Math.min(canvas.width / src.width, canvas.height / src.height), w = src.width * k, h = src.height * k;
+  const x = (canvas.width - w) / 2, y = (canvas.height - h) / 2;
+  if (x > 0.5 || y > 0.5) { g.fillStyle = '#000'; g.fillRect(0, 0, canvas.width, canvas.height); }
+  g.drawImage(src, x, y, w, h);
+  g.drawImage(ink, x, y, w, h);
 }
 /** A JPEG of the picture, made without waiting, so a share sheet still counts as opened by the tap. */
 export function takePhoto(ink) {

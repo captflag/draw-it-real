@@ -25,6 +25,7 @@ let toastTimer;
 function say(text, ms = 3500) {                       // ms = 0 keeps the message up until the next one
   clearTimeout(toastTimer);
   if (text) $('toast').textContent = text;
+  $('toast').dataset.staying = text && !ms ? 'yes' : '';   // a message that stays up is a problem the person must see
   $('toast').classList.toggle('show', !!text);
   if (text && ms) toastTimer = setTimeout(() => $('toast').classList.remove('show'), ms);
 }
@@ -199,6 +200,7 @@ async function openCamera() {
   const result = await startCamera(facing, fakecam);
   $('flip').hidden = !result.ok || result.cameras < 2;
   $('air').hidden = $('edges').hidden = !result.ok;
+  if (!result.ok) setAir(false);
   if (!result.ok) say((CAMERA_TROUBLE[result.reason] || 'Camera problem (' + result.reason + ').') + ' You can still draw.', 0);
   return result.ok;
 }
@@ -548,7 +550,11 @@ function begin() {
   setTimeout(showPrompt, 9000);
   if (gift) {
     history.replaceState(null, '', location.pathname + location.search);   // a reload should not bring it out twice
-    bringOut(gift).then(t => { if (t) { welcome(t); keep(t); say('Here is the toy you were sent. Grab it, throw it, or tap it.', 6000); } });
+    bringOut(gift).then(t => {
+      if (!t) return;
+      welcome(t); keep(t);
+      if (!$('toast').dataset.staying) say('Here is the toy you were sent. Grab it, throw it, or tap it.', 6000);   // never over a camera problem
+    });
   }
 }
 $('go').onclick = async () => {
