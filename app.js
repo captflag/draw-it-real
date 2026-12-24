@@ -15,9 +15,10 @@ const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const demo = params.has('demo'), fakecam = params.has('fakecam');
 const ink = $('ink'), ctx = ink.getContext('2d');
-const store = {                                       // remembered on this device; private browsing may refuse storage
-  get(k) { try { return localStorage.getItem('draw-it-real.' + k); } catch { return null; } },
-  set(k, v) { try { localStorage.setItem('draw-it-real.' + k, v); } catch { /* fine without */ } },
+const store = {                                       // remembered on this device
+  unsaved: {},                                        // what the device refused to keep (storage full or blocked): still good for this visit
+  get(k) { if (k in this.unsaved) return this.unsaved[k]; try { return localStorage.getItem('draw-it-real.' + k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem('draw-it-real.' + k, v); delete this.unsaved[k]; } catch { this.unsaved[k] = v; } },
   list(k) { try { const v = JSON.parse(this.get(k)); return Array.isArray(v) ? v.filter(x => typeof x === 'string') : []; } catch { return []; } },
 };
 
@@ -79,7 +80,6 @@ ink.addEventListener('contextmenu', e => e.preventDefault());   // a right-click
 ink.addEventListener('pointerdown', e => {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   closePanels();
-  unlockAudio();                                     // phones suspend sound after a call or a lock; any touch wakes it
   try { ink.setPointerCapture(e.pointerId); } catch { /* keeps working without capture */ }
   const x = e.clientX, y = e.clientY, t = thingAt(x, y);
   if (t) {
@@ -114,7 +114,7 @@ ink.addEventListener('pointermove', e => {
   if (Math.hypot(f.x - f.x0, f.y - f.y0) > 10) f.moved = true;
   const t = f.t, feet = f.y + f.dy;
   t.x = clamp(f.x + f.dx, 0, view.W);
-  t.vx = f.vx; t.vz = -f.vy;                         // so a carried toy knocks others away
+  t.vx = clamp(f.vx, -2600, 2600); t.vz = clamp(-f.vy, -2600, 2600);   // so a carried toy knocks others away, but not into orbit
   if (feet > t.floor) { t.floor = t.ground = Math.min(feet, view.H - 4); t.z = 0; }   // dragged below its floor: the floor comes along
   else t.z = t.floor - feet;
 });
@@ -196,8 +196,8 @@ const CAMERA_TROUBLE = {
   Insecure: 'The camera needs an https:// address.',
 };
 async function openCamera() {
-  wantCamera = true;
   const result = await startCamera(facing, fakecam);
+  wantCamera = result.ok;                              // a camera that was refused is not asked for again each time the page comes back
   $('flip').hidden = !result.ok || result.cameras < 2;
   $('air').hidden = $('edges').hidden = !result.ok;
   if (!result.ok) setAir(false);
@@ -205,8 +205,10 @@ async function openCamera() {
   return result.ok;
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && wantCamera && cameraNeedsRestart()) openCamera();
+  if (document.hidden) { if (recorder) toggleRecord(); return; }   // nothing is drawn while hidden: finish the video now, not as a frozen minute
+  if (wantCamera && cameraNeedsRestart()) openCamera();
 });
+document.addEventListener('pointerdown', unlockAudio, true);   // phones suspend sound after a call or a lock; any touch anywhere wakes it
 
 // ---------- optional: draw in the air by pinching ----------
 let airOn = false, pinching = false, tip = null, airStroke = null;
@@ -215,7 +217,10 @@ function endAirStroke() {                              // a pinch too short to d
   if (i >= 0 && airStroke.length < 2) { strokes.splice(i, 1); refreshButtons(); }
   airStroke = null;
 }
-function setAir(on) { airOn = on; $('air').setAttribute('aria-pressed', on); }
+function setAir(on) {
+  airOn = on; $('air').setAttribute('aria-pressed', on);
+  if (!on) { endAirStroke(); pinching = false; tip = null; }   // or the next pinch would join up with this one
+}
 async function toggleAir() {
   setAir(!airOn);
   if (!airOn) return say('');
@@ -235,7 +240,8 @@ function trackHand() {
   tip = tip ? [tip[0] * 0.5 + hand.tip[0] * 0.5, tip[1] * 0.5 + hand.tip[1] * 0.5] : hand.tip;  // smooth jitter
   if (pinching) {                                     // the stroke may have been made into a toy, undone or cleared mid-pinch: start a new one
     if (!was || !strokes.includes(airStroke)) strokes.push(airStroke = pen([], colour));
-    airStroke.push(tip);
+    const p = airStroke[airStroke.length - 1];
+    if (!p || Math.hypot(tip[0] - p[0], tip[1] - p[1]) >= 1.5) airStroke.push(tip);
     refreshButtons();
   } else if (was) endAirStroke();
   return { x: tip[0], y: tip[1], pinch: pinching };
@@ -252,7 +258,7 @@ function refreshButtons() {
 async function make() {
   if (busy || !strokes.some(s => s.length > 1)) return;
   busy = true;
-  const mine = strokes;                                // keep drawing while it builds: new strokes go to the next toy
+  const mine = strokes.map(s => pen(s.slice(), s.c));  // a copy: a finger still drawing must not change the toy after the fact
   strokes = []; inkDirty = true;
   refreshButtons();
   const wipesBefore = wipes;
@@ -382,7 +388,10 @@ async function bringOut(text, yCentre = view.H * 0.42) {
   if (!toy) return null;
   const k = Math.min(1, view.W * 0.7 / toy.w, view.H * 0.4 / toy.h);
   const x0 = view.W / 2 - toy.w * k / 2 + (Math.random() - 0.5) * view.W * 0.2, y0 = yCentre - toy.h * k / 2;
-  return addThing(toy.strokes.map(s => pen(s.map(p => [x0 + p[0] * k, y0 + p[1] * k]), s.c)), toy.look);
+  const wipesBefore = wipes;
+  const t = await addThing(toy.strokes.map(s => pen(s.map(p => [x0 + p[0] * k, y0 + p[1] * k]), s.c)), toy.look);
+  if (t && wipes !== wipesBefore) { removeThing(t); return null; }   // cleared while it was building: stay cleared
+  return t;
 }
 $('shelfBtn').onclick = () => { if (togglePanel('shelf', 'shelfBtn')) showShelf(); };
 $('bring').onclick = async () => {

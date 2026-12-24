@@ -4,9 +4,9 @@ const CACHE = 'draw-it-real-v3';
 const SHELL = ['./', 'index.html', 'app.js', 'core.js', 'scene.js', 'media.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png',
   'vendor/three.module.js', 'vendor/addons/objects/MarchingCubes.js', 'vendor/BagelFatOne-latin.woff2'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
-// drop copies kept by older versions: mixing their files with new ones could leave the app stuck offline
+// drop copies kept by older versions of this app (and only this app: other sites on the same address keep theirs)
 self.addEventListener('activate', e => e.waitUntil(
-  caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
+  caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('draw-it-real-') && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;

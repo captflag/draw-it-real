@@ -2,7 +2,7 @@
 
 export const TAU = Math.PI * 2;
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-export const GRAVITY = 1800, SPEED = 160, DRIVE = 190;   // pixels and seconds
+export const GRAVITY = 1800, SPEED = 160, DRIVE = 190, MAX_SPEED = 2600;   // pixels and seconds
 export const LOOK_NAMES = ['Plastic', 'Clay', 'Metal', 'Glass', 'Jelly'];
 export const COLOURS = ['#ff4d3d', '#ffc928', '#23c58a', '#2aa8ff', '#8b5cf6', '#ff5fa8', '#f4f1ea', '#23252b'];
 export const COLOUR_NAMES = ['Tomato', 'Sunflower', 'Mint', 'Sky', 'Grape', 'Bubblegum', 'Milk', 'Liquorice'];
@@ -75,7 +75,7 @@ export function findWheels(strokes) {
     const cx = (Math.max(...sx) + Math.min(...sx)) / 2, cy = (Math.max(...sy) + Math.min(...sy)) / 2, r = (bw + bh) / 4;
     const wobble = Math.sqrt(s.reduce((sum, p) => sum + (Math.hypot(p[0] - cx, p[1] - cy) - r) ** 2, 0) / s.length) / r;
     const closed = Math.hypot(s[0][0] - s[s.length - 1][0], s[0][1] - s[s.length - 1][1]) < 0.7 * r;
-    if (closed && wobble < 0.22 && bw / bh > 0.65 && bw / bh < 1.55 && r > 8 && r < 0.3 * width && cy > top + 0.5 * height) round.push({ s, cx, cy, r });
+    if (closed && wobble < 0.22 && bw / bh > 0.65 && bw / bh < 1.55 && r > Math.min(8, 0.02 * width) && r < 0.3 * width && cy > top + 0.5 * height) round.push({ s, cx, cy, r });
   }
   if (round.length < 2 || round.length === strokes.length) return null;
   const floor = Math.max(...round.map(w => w.cy + w.r));
@@ -91,7 +91,7 @@ export function findWheels(strokes) {
 export function makeBody({ x, floor, w, h, vehicle = false, lane = 0, dir }) {
   return { x, px: x, floor, ground: floor, w, h, vehicle, lane, dir: dir ?? (vehicle ? 1 : Math.random() < 0.5 ? -1 : 1),
     jump: Math.sqrt(2 * GRAVITY * clamp(0.45 * h, 40, 170)), vx: 0, z: 0, vz: 0, slide: 0, s: 0, sv: 0, tilt: 0, spin: 0, spinV: 0, roll: 0,
-    rest: 0.7, age: 0, bump: 0, held: false, ledge: null, thrownAt: -Infinity };
+    rest: 0.7, age: 0, bump: 0, stall: 0, lastX: x, held: false, ledge: null, thrownAt: -Infinity };
 }
 
 /** Step off a real edge: keep the feet where they are, but measure height from the toy's own floor again. */
@@ -125,6 +125,7 @@ export function stepPhysics(t, dt, world, on = {}) {
     t.z += t.vz * dt; t.x += t.vx * dt;
     if (t.x < half) { t.x = half; t.vx = Math.abs(t.vx) * 0.6; }
     if (t.x > W - half) { t.x = W - half; t.vx = -Math.abs(t.vx) * 0.6; }
+    if (t.vz > 0 && t.ground - t.z - t.h / 2 < 0) t.vz *= -0.5;   // half off the top of the screen: bounce back, never gone for long
     if (t.vz < 0 && !t.ledge) {                      // falling: did the feet just pass a real edge?
       const feet = t.ground - t.z;
       for (const L of ledges)
@@ -140,7 +141,13 @@ export function stepPhysics(t, dt, world, on = {}) {
       t.sv -= Math.min(8, hit / 165);                // squash
       if (Math.abs(t.vx) > 20) t.dir = Math.sign(t.vx);
       if (hit > t.jump * 1.25) { on.thud?.(hit); t.vz = hit * 0.36; t.vx *= 0.7; }   // dropped or thrown: bounce
-      else { t.vz = 0; t.vx = 0; t.rest = 0.25 + Math.random() * 0.5; }
+      else {
+        t.vz = 0; t.vx = 0;
+        // A toy squeezed against something is nudged up a hair every frame and "lands" again. Only a real landing
+        // starts a new rest; otherwise the rest keeps counting, or the toy would never hop free.
+        if (hit > 60) t.rest = 0.25 + Math.random() * 0.5;
+        else if (!t.vehicle && (t.rest -= dt) <= 0) { t.vz = t.jump; t.vx = t.dir * SPEED; }
+      }
     }
   } else {                                           // on the ground
     t.slide = (t.slide + GRAVITY * gx * 0.6 * dt) * Math.exp(-3 * dt);   // a tilted phone makes everything slide downhill
@@ -151,6 +158,11 @@ export function stepPhysics(t, dt, world, on = {}) {
       const from = t.x;
       t.x = clamp(t.x + (DRIVE * Math.cos(t.spin) + t.slide) * dt, half, W - half);
       t.vx = dt > 0 ? (t.x - from) / dt : 0;         // its real speed: against a wall that is zero, so it does not shove other toys
+      if (Math.abs(gx) <= 0.15) {                    // blocked (pushed back every frame by a toy in its way): after a moment, turn round
+        t.stall = Math.abs(t.x - t.lastX) < 0.3 * DRIVE * dt ? t.stall + dt : 0;
+        if (t.stall > 0.8) { t.dir = -t.dir; t.stall = 0; }
+      }
+      t.lastX = t.x;
       if (Math.random() < dt * 3) t.sv -= 1 + Math.random() * 1.6;   // bumps in the road
     } else {
       t.x = clamp(t.x + t.slide * dt, half, W - half);
@@ -196,9 +208,11 @@ export function collide(things, on = {}) {
       const kick = -1.5 * closing / (wa + wb);
       a.vx -= kick * nx * wa; a.vz += kick * ny * wa;
       b.vx += kick * nx * wb; b.vz -= kick * ny * wb;
+      for (const t of [a, b]) if (!t.held) { t.vx = clamp(t.vx, -MAX_SPEED, MAX_SPEED); t.vz = clamp(t.vz, -MAX_SPEED, MAX_SPEED); }
       for (const t of [a, b]) {
         if (t.held) continue;
-        if (Math.abs(t.vx) > 20) t.dir = Math.sign(t.vx);   // knocked sideways: head that way from now on
+        // knocked sideways: head that way from now on. Not a driving vehicle: its heading is its own (see the stall rule)
+        if (Math.abs(t.vx) > 20 && !(t.vehicle && t.z <= 0)) t.dir = Math.sign(t.vx);
         if (t.z <= 0 && t.vz <= 0) { t.vz = 0; if (!t.vehicle) t.vx = 0; }   // cannot be knocked into the floor
         if (t.bump > 0) continue;                    // still pressed together: one wobble per bump, not one per frame
         t.bump = 0.3;
@@ -280,26 +294,30 @@ export function trackLedges(known, seen, tolerance = 16) {
 export const MAX_STROKES = 48;                        // 48 strokes of 80 points still fit decodeToy's size limit
 const MAX_POINTS = 80;
 
-/**
- * Fewer points, same shape (Ramer-Douglas-Peucker): drops points that sit within `eps` of the line between
- * their neighbours. A hand-drawn circle of 200 points comes out as a couple of dozen.
- */
-export function simplify(pts, eps) {
+/** Which points to keep (Ramer-Douglas-Peucker): 1 for points further than `eps` from the straight run between kept neighbours. */
+function keepers(pts, eps) {
   const keep = new Uint8Array(pts.length), stack = [[0, pts.length - 1]];
   keep[0] = keep[pts.length - 1] = 1;
   while (stack.length) {
     const [a, b] = stack.pop();
-    const ax = pts[a][0], ay = pts[a][1], dx = pts[b][0] - ax, dy = pts[b][1] - ay, len = Math.hypot(dx, dy);
+    const ax = pts[a][0], ay = pts[a][1], dx = pts[b][0] - ax, dy = pts[b][1] - ay, len2 = dx * dx + dy * dy;
     let far = -1, most = eps;
-    for (let i = a + 1; i < b; i++) {                // a closed loop starts and ends on one spot: measure from that spot
-      const d = len < 1e-9 ? Math.hypot(pts[i][0] - ax, pts[i][1] - ay) : Math.abs((pts[i][0] - ax) * dy - (pts[i][1] - ay) * dx) / len;
+    for (let i = a + 1; i < b; i++) {
+      // distance to the run itself, not to the endless line through it: a stroke that goes out and comes back
+      // keeps its tip, and a closed loop (which starts and ends on one spot) is measured from that spot
+      const u = len2 < 1e-9 ? 0 : clamp(((pts[i][0] - ax) * dx + (pts[i][1] - ay) * dy) / len2, 0, 1);
+      const d = Math.hypot(pts[i][0] - ax - u * dx, pts[i][1] - ay - u * dy);
       if (d > most) { most = d; far = i; }
     }
     if (far >= 0) { keep[far] = 1; stack.push([a, far], [far, b]); }
   }
+  return keep;
+}
+/** Fewer points, same shape. A hand-drawn circle of 200 points comes out as a couple of dozen. */
+export function simplify(pts, eps) {
+  const keep = keepers(pts, eps);
   return pts.filter((_, i) => keep[i]);
 }
-const thin = (pts, n) => Array.from({ length: n }, (_, i) => pts[Math.round(i * (pts.length - 1) / (n - 1))]);   // evenly, ends kept
 
 /** strokes: arrays of [x, y] with .col (a colour from COLOURS). Returns URL-safe text. */
 export function encodeToy({ look, strokes }) {
@@ -310,9 +328,11 @@ export function encodeToy({ look, strokes }) {
   const bytes = [1, Math.max(0, LOOK_NAMES.indexOf(look)), strokes.length, Math.min(65535, Math.round(w)) >> 8, Math.round(w) & 255, Math.min(65535, Math.round(h)) >> 8, Math.round(h) & 255];
   for (const s of strokes) {
     const q = s.map(p => [Math.round((p[0] - x0) / w * 255), Math.round((p[1] - y0) / h * 255)]);   // 0..255 inside the drawing
-    let pts = simplify(q, 0.6);
-    if (pts.length < 12 && q.length >= 12) pts = thin(q, 12);   // keep small circles round enough to still count as wheels
-    if (pts.length > MAX_POINTS) pts = thin(pts, MAX_POINTS);
+    const keep = keepers(q, 0.6);
+    if (keep.reduce((n, k) => n + k, 0) < 12 && q.length >= 12)        // few points left: add evenly spaced ones, so a small
+      for (let i = 0; i < 12; i++) keep[Math.round(i * (q.length - 1) / 11)] = 1;   // circle stays round enough to count as a wheel
+    let pts = q.filter((_, i) => keep[i]);
+    if (pts.length > MAX_POINTS) pts = Array.from({ length: MAX_POINTS }, (_, i) => pts[Math.round(i * (pts.length - 1) / (MAX_POINTS - 1))]);
     bytes.push(Math.max(0, COLOURS.indexOf(s.col)), pts.length);
     for (const p of pts) bytes.push(p[0], p[1]);
   }

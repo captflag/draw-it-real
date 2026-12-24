@@ -243,3 +243,54 @@ test('physics: a vehicle held against a wall by tilt reports no speed', () => {
   run(t, 5, world({ gx: 0.3 }));
   assert.equal(t.vx, 0);
 });
+
+// ---- regressions from the second review ----
+
+test('physics: a vehicle never stays pinned with a toy against a wall', () => {
+  let seed = 4242;
+  const realRandom = Math.random;
+  Math.random = () => (seed = seed * 16807 % 2147483647) / 2147483647;     // repeatable
+  try {
+    for (let r = 0; r < 12; r++) {
+      const w = world({ W: [390, 844, 1280][r % 3], H: 600 });
+      const things = [makeBody({ x: w.W / 2, floor: 500, w: 180, h: 90, vehicle: true })];
+      for (let i = 0; i < 2 + r % 3; i++) things.push(makeBody({ x: 60 + Math.random() * (w.W - 120), floor: 500 - Math.random() * 30, w: 90 + Math.random() * 60, h: 90 + Math.random() * 60 }));
+      things.forEach(t => { t.age = 1; });
+      let still = 0, longest = 0, lastX = things[0].x;
+      for (let f = 0; f < 120 * 60; f++) {
+        for (const t of things) stepPhysics(t, 1 / 60, w);
+        collide(things);
+        still = Math.abs(things[0].x - lastX) < 0.05 ? still + 1 / 60 : 0;
+        longest = Math.max(longest, still);
+        lastX = things[0].x;
+      }
+      assert.ok(longest < 10, `run ${r}: the vehicle stood still for ${longest.toFixed(1)} s`);
+    }
+  } finally { Math.random = realRandom; }
+});
+
+test('physics: toys bounce off the top of the screen and bumps cannot launch them into orbit', () => {
+  const t = makeBody({ x: 400, floor: 500, w: 80, h: 80 });
+  t.vz = 2600; t.z = 1; t.rest = 99;
+  let top = Infinity;
+  for (let i = 0; i < 600; i++) { stepPhysics(t, 1 / 120, world({ gy: 0.35 })); top = Math.min(top, t.ground - t.z - t.h / 2); }
+  assert.ok(top > -80, `went ${-top.toFixed(0)} px above the screen`);
+  const a = makeBody({ x: 380, floor: 500, w: 100, h: 100 }), b = makeBody({ x: 420, floor: 500, w: 100, h: 100 });
+  a.age = b.age = 1; a.held = true; a.vx = 9000; a.z = b.z = 50;
+  collide([a, b]);
+  assert.ok(Math.abs(b.vx) <= 2600 && Math.abs(b.vz) <= 2600);
+});
+
+test('findWheels: a vehicle shrunk for a small screen is still a vehicle', () => {
+  const shrink = k => [box(100 * k, 100 * k, 900 * k, 300 * k), ring(250 * k, 320 * k, 24 * k), ring(750 * k, 320 * k, 24 * k)];
+  assert.equal(findWheels(shrink(1))?.length, 2);
+  assert.equal(findWheels(shrink(0.28))?.length, 2, 'wheels of radius 7 px on a 224 px wide bus');
+});
+
+test('simplify and toy text: a stroke that goes out and comes back keeps its tip', () => {
+  const antenna = pen([...Array.from({ length: 60 }, (_, i) => [100, 300 - i * 200 / 59]), ...Array.from({ length: 60 }, (_, i) => [100, 100 + i * 200 / 59])], COLOURS[2]);
+  assert.ok(simplify(antenna, 0.6).some(p => p[1] < 101), 'the far end survives simplifying');
+  const toy = decodeToy(encodeToy({ look: 'Clay', strokes: [antenna, box(60, 300, 140, 360)] }));
+  const tip = Math.min(...toy.strokes[0].map(p => p[1])), base = Math.max(...toy.strokes[0].map(p => p[1]));
+  assert.ok(base - tip > 195, `antenna saved ${Math.round(base - tip)} px long, drawn 200`);
+});
