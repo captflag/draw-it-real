@@ -1,7 +1,7 @@
 // Run with: npm test   (or: node --test)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { simplify, poisson, weld, smooth, findWheels, makeBody, stepPhysics, leaveLedge, collide, tiltToGravity,
+import { findDetails, insideOutline, isClosed, simplify, poisson, weld, smooth, findWheels, makeBody, stepPhysics, leaveLedge, collide, tiltToGravity,
   findLedges, trackLedges, encodeToy, decodeToy, nextPrompt, PROMPTS, COLOURS, GRAVITY } from '../core.js';
 
 const pen = (pts, col) => Object.assign(pts, { col, c: col });
@@ -293,4 +293,21 @@ test('simplify and toy text: a stroke that goes out and comes back keeps its tip
   const toy = decodeToy(encodeToy({ look: 'Clay', strokes: [antenna, box(60, 300, 140, 360)] }));
   const tip = Math.min(...toy.strokes[0].map(p => p[1])), base = Math.max(...toy.strokes[0].map(p => p[1]));
   assert.ok(base - tip > 195, `antenna saved ${Math.round(base - tip)} px long, drawn 200`);
+});
+
+test('findDetails: eyes and a smile are details of a face; wheels, stacked shapes and lone strokes are not', () => {
+  const head = ring(300, 300, 100), eyeL = ring(265, 275, 13), eyeR = ring(335, 275, 13);
+  const smile = pen(Array.from({ length: 15 }, (_, i) => [250 + i * 7, 330 + 20 * Math.sin(i * Math.PI / 14)]), COLOURS[0]);
+  const face = findDetails([head, eyeL, eyeR, smile]);
+  assert.equal(face.size, 3);
+  assert.equal(face.get(smile), head);
+  assert.ok(!face.has(head));
+  assert.ok(insideOutline([300, 300], head) && !insideOutline([450, 300], head));
+  assert.ok(isClosed(head, 200) && !isClosed(smile, 200));
+  assert.equal(findDetails([box(100, 100, 400, 200), ring(170, 220, 40), ring(330, 220, 40)]).size, 0, 'wheels hang below the body');
+  assert.equal(findDetails([ring(300, 400, 90), ring(300, 270, 60)]).size, 0, 'a snowman is two shapes, not a shape with a detail');
+  assert.equal(findDetails([head]).size, 0);
+  assert.equal(findDetails([smile, pen([[0, 0], [50, 50]], COLOURS[0])]).size, 0, 'nothing closed to sit on');
+  const pupil = ring(265, 275, 5);
+  assert.equal(findDetails([head, eyeL, pupil]).get(pupil), eyeL, 'a pupil belongs to its eye, the smallest shape that holds it');
 });

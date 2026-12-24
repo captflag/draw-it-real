@@ -26,6 +26,40 @@ export function poisson(cover, G) {
   return out;
 }
 
+/** A stroke whose ends meet is a closed shape and gets filled. `size` is the larger side of the whole drawing. */
+export const isClosed = (s, size) => s.length > 2 && Math.hypot(s[0][0] - s[s.length - 1][0], s[0][1] - s[s.length - 1][1]) < 0.25 * size;
+
+/** Is the point inside the closed outline? (even-odd rule) */
+export function insideOutline(p, outline) {
+  let inside = false;
+  for (let i = 0, j = outline.length - 1; i < outline.length; j = i++) {
+    const a = outline[i], b = outline[j];
+    if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Details drawn on top of a shape (eyes, a smile, a window) rather than part of its outline: strokes that lie
+ * mostly inside another, clearly larger, closed stroke. Returns a Map from each detail stroke to the shape it sits on.
+ * These would vanish into the silhouette, so the toy keeps them as markings.
+ */
+export function findDetails(strokes) {
+  const all = strokes.flat(), xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+  const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  const area = s => (Math.max(...s.map(p => p[0])) - Math.min(...s.map(p => p[0]))) * (Math.max(...s.map(p => p[1])) - Math.min(...s.map(p => p[1])));
+  const shapes = strokes.filter(s => isClosed(s, size)).map(s => ({ s, area: area(s) })).sort((a, b) => a.area - b.area);
+  const details = new Map();
+  for (const s of strokes) {
+    const mine = area(s);
+    for (const shape of shapes) {                      // smallest shape that holds it: an eye sits on the face, not on the whole body
+      if (shape.s === s || shape.area < mine * 1.5) continue;
+      if (s.filter(p => insideOutline(p, shape.s)).length >= 0.7 * s.length) { details.set(s, shape.s); break; }
+    }
+  }
+  return details;
+}
+
 /** Merge a triangle soup (coordinates in a -1..1 box) into one connected, indexed skin. */
 export function weld(soup) {
   const index = new Uint32Array(soup.length / 3), out = [], seen = new Map(), Q = 8192, R = 2 * Q + 1;

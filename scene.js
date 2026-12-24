@@ -1,7 +1,7 @@
 // The 3D side: renderer, lighting from the real room, turning strokes into toy meshes, and posing them each frame.
 import * as THREE from 'three';
 import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
-import { COLOURS, poisson, weld, smooth, findWheels, makeBody } from './core.js';
+import { COLOURS, poisson, weld, smooth, findWheels, findDetails, isClosed, makeBody } from './core.js';
 
 export const video = document.getElementById('cam');
 /** Shared facts about the picture: size in CSS pixels, sharpness, and what the camera is doing. */
@@ -114,15 +114,19 @@ function makeMaterial(lookName, c, map) {
 const G = 96;                                        // grid cells per side (and per depth)
 const cubes = new MarchingCubes(G, new THREE.MeshBasicMaterial(), false, false, 300000);  // used as a mesh builder only, never shown
 
-function paint(g, strokes, size, inColour) {
+function paint(g, strokes, size, inkOf) {
   for (const s of strokes) {
-    if (inColour) g.fillStyle = g.strokeStyle = s.col;
+    if (inkOf) g.fillStyle = g.strokeStyle = inkOf(s);
     g.beginPath();
     s.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]));
-    const a = s[0], b = s[s.length - 1];
-    if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.25 * size) { g.closePath(); g.fill(); }  // ends meet: a closed shape
+    if (isClosed(s, size)) { g.closePath(); g.fill(); }   // ends meet: a closed shape
     g.stroke();
   }
+}
+/** A shade of the colour that shows up against it: darker, or lighter when the colour is already dark. */
+function marking(hex) {
+  const c = new THREE.Color(hex), dark = 0.3 * c.r + 0.6 * c.g + 0.1 * c.b < 0.08;
+  return '#' + c.lerp(new THREE.Color(dark ? 0xffffff : 0x000000), dark ? 0.6 : 0.62).getHexString();
 }
 
 /**
@@ -148,7 +152,7 @@ export async function inflate(strokes, pale = 0) {
   const g = c.getContext('2d', { willReadFrequently: true });
   g.setTransform(1 / cell, 0, 0, 1 / cell, -ox / cell, -oy / cell);
   g.lineWidth = lineW; g.lineJoin = g.lineCap = 'round'; g.fillStyle = g.strokeStyle = '#fff';
-  paint(g, strokes, size, false);
+  paint(g, strokes, size, null);
   const rgba = g.getImageData(0, 0, G, G).data, cover = new Uint8Array(G * G);
   for (let i = 0; i < cover.length; i++) cover[i] = rgba[i * 4 + 3];
   const P = poisson(cover, G);
@@ -177,9 +181,13 @@ export async function inflate(strokes, pale = 0) {
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setIndex(new THREE.BufferAttribute(index, 1));
 
-  // 4. several ink colours: paint the drawing onto the toy, projected straight through it
+  // 4. several ink colours, or details drawn inside a shape (eyes, a smile): paint the drawing onto the toy,
+  //    projected straight through it. A detail in the same ink as the shape under it would be invisible, so it
+  //    is painted as a darker marking.
   let map = null;
-  if (new Set(strokes.map(s => s.col)).size > 1) {
+  const details = findDetails(strokes);
+  const inkOf = s => details.has(s) && details.get(s).col === s.col ? marking(s.col) : s.col;
+  if (details.size || new Set(strokes.map(s => s.col)).size > 1) {
     const uv = new Float32Array(pos.length / 3 * 2);
     for (let v = 0; v < uv.length / 2; v++) {        // mesh lives in a -1..1 box; half a cell of offset between grid and canvas
       uv[v * 2] = pos[v * 3] / 2 + 0.5 + 0.5 / G;
@@ -192,8 +200,9 @@ export async function inflate(strokes, pale = 0) {
     mg.fillStyle = strokes[0].col; mg.fillRect(0, 0, CM, CM);
     mg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
     mg.lineJoin = mg.lineCap = 'round';
-    mg.lineWidth = lineW + 3 * cell; paint(mg, strokes, size, true);   // slightly fat first, so the rim of the toy is covered
-    mg.lineWidth = lineW; paint(mg, strokes, size, true);
+    mg.lineWidth = lineW + 3 * cell; paint(mg, strokes.filter(s => !details.has(s)), size, inkOf);   // slightly fat first, so the rim of the toy is covered
+    mg.lineWidth = lineW; paint(mg, strokes.filter(s => !details.has(s)), size, inkOf);
+    mg.lineWidth = Math.max(6, lineW * 0.55); paint(mg, [...details.keys()], size, inkOf);   // details last, as finer lines, so they sit on top
     if (pale) { mg.setTransform(1, 0, 0, 1, 0, 0); mg.fillStyle = `rgba(255,255,255,${pale})`; mg.fillRect(0, 0, CM, CM); }
     map = new THREE.CanvasTexture(mc);
     map.colorSpace = THREE.SRGBColorSpace;
